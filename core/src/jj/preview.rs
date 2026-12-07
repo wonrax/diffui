@@ -150,6 +150,7 @@ pub(crate) async fn preview_at_operation(
     seen_op: Option<&str>,
     cancel: &CancelFlag,
 ) -> Result<(DraftSimulation, Option<PostOpGraph>)> {
+    let settings = &unsigned(settings)?;
     let workspace = super::workspace::load_workspace(settings, &repository.root)?;
     let loader = workspace.repo_loader();
     let operation = super::history::load_operation(loader, operation_hex).await?;
@@ -167,6 +168,24 @@ pub(crate) async fn preview_at_operation(
         seen_op,
     };
     preview(&scope, request, graph_revset, cancel).await
+}
+
+/// `settings` with commit signing off. jj-lib signs as it writes each commit,
+/// and a simulation writes every commit it moves only to throw them away: with
+/// `signing.behavior = "own"` that is one run of the signing program per
+/// commit (1Password's, say, at seconds a call) for nothing.
+fn unsigned(settings: &UserSettings) -> Result<UserSettings> {
+    let mut config = settings.config().clone();
+    config.add_layer(
+        jj_lib::config::ConfigLayer::parse(
+            jj_lib::config::ConfigSource::CommandArg,
+            "signing.behavior = \"drop\"",
+        )
+        .context("failed to parse the preview's signing override")?,
+    );
+    settings
+        .with_new_config(config)
+        .context("failed to build the preview's settings")
 }
 
 /// Merge the parents' trees and write the merge as the new `@`, like the real

@@ -1064,6 +1064,42 @@ fn a_signing_failure_pushes_nothing_and_rewrites_nothing() {
     assert_eq!(harness::operation_log(&repo.root).len(), ops);
 }
 
+/// A preview's commits are thrown away, so it never runs the signer, even
+/// when `signing.behavior = "own"` signs every real rewrite.
+#[test]
+#[cfg(unix)]
+fn a_rebase_preview_never_signs() {
+    use diffui_core::{Destination, PreviewRequest, RebaseSourceMode};
+
+    let (config, log) = signing_config("preview-no-sign", "own", false, "");
+    let Some((mut repo, _remote)) = setup_with_config("preview-no-sign", Some(&config)) else {
+        return;
+    };
+    let first = commit(&mut repo, "a.txt", "first");
+    commit(&mut repo, "b.txt", "second");
+    let third = commit(&mut repo, "c.txt", "third");
+    let calls = sign_calls(&log);
+    assert!(calls > 0, "own signs real writes");
+    let ops = harness::operation_log(&repo.root).len();
+
+    let events = repo.run(|job| Command::Preview {
+        job,
+        draft: PreviewRequest::Rebase {
+            mode: RebaseSourceMode::WithDescendants,
+            sources: vec![at(&third)],
+            destination: Destination::Onto(at(&first)),
+        },
+        graph: None,
+        seen_op: None,
+    });
+    assert!(
+        matches!(events.last(), Some(Payload::PreviewDone { .. })),
+        "{events:?}"
+    );
+    assert_eq!(sign_calls(&log), calls, "the preview ran the signer");
+    assert_eq!(harness::operation_log(&repo.root).len(), ops);
+}
+
 /// Undoing a push rolls back only the local record of the remote; jj-cli
 /// warns that it often leaves conflicted bookmarks. The undo is refused until
 /// the user confirms it, and the confirmed rerun is still a plain `jj undo`.
