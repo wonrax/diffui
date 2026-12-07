@@ -27,7 +27,7 @@ fn enable_shim() {
 
 /// A scratch repo with a bare remote `origin` and `config` as its repo
 /// config. Returns the root and the remote.
-fn setup(test: &str, config: &str) -> Option<(PathBuf, PathBuf)> {
+pub(crate) fn setup(test: &str, config: &str) -> Option<(PathBuf, PathBuf)> {
     if !harness::git_available() {
         eprintln!("skipping: the git CLI is not on PATH");
         return None;
@@ -42,7 +42,7 @@ fn setup(test: &str, config: &str) -> Option<(PathBuf, PathBuf)> {
 }
 
 /// A commit under bookmark `feature`, ready to push. Returns the commit.
-fn prepare(repo: &mut TestRepo) -> String {
+pub(crate) fn prepare(repo: &mut TestRepo) -> String {
     harness::commit_file(repo, "a.txt", "first\n", "first");
     let rows = repo.graph("@-");
     let first = rows[0].summary.commit_id.clone();
@@ -54,7 +54,7 @@ fn prepare(repo: &mut TestRepo) -> String {
     first
 }
 
-fn push_feature() -> MutationOp {
+pub(crate) fn push_feature() -> MutationOp {
     MutationOp::Push(PushRequest {
         remote: "origin".to_owned(),
         targets: vec![PushTarget::Bookmark("feature".into())],
@@ -63,11 +63,11 @@ fn push_feature() -> MutationOp {
     })
 }
 
-fn heartbeat_size(heartbeat: &Path) -> u64 {
+pub(crate) fn heartbeat_size(heartbeat: &Path) -> u64 {
     std::fs::metadata(heartbeat).map_or(0, |meta| meta.len())
 }
 
-fn mutate(op: MutationOp) -> impl FnOnce(JobId) -> Command {
+pub(crate) fn mutate(op: MutationOp) -> impl FnOnce(JobId) -> Command {
     move |job| Command::Mutate {
         job,
         op,
@@ -176,7 +176,7 @@ fn stuck_signer_config(test: &str) -> (String, PathBuf) {
 }
 
 /// Make `origin` a remote that never answers a push.
-fn stall_receive_pack(root: &Path, test: &str) -> PathBuf {
+pub(crate) fn stall_receive_pack(root: &Path, test: &str) -> PathBuf {
     stall_remote(root, test, "remote.origin.receivepack")
 }
 

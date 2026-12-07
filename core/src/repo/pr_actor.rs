@@ -33,7 +33,7 @@ pub(super) fn spawn(
     let (work_tx, mut work) = mpsc::unbounded_channel();
     let routed = jobs.clone();
     tokio::spawn(async move {
-        route_commands(commands, work_tx, routed.clone()).await;
+        route_commands(commands, work_tx, routed.clone(), |_| {}).await;
         // The tab is gone: stop the download it was waiting on rather than
         // let it run to its end.
         if let Ok(mut jobs) = routed.lock() {

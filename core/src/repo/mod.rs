@@ -210,12 +210,16 @@ pub(crate) type Jobs = Arc<Mutex<CancelRegistry>>;
 /// live whether the job is running, still queued, or waiting its turn out of
 /// order behind some other job.
 ///
+/// `on_cancel` hears each cancel once its flag is up, for an actor that can
+/// answer a job still in its queue without waiting for it to come up.
+///
 /// Returns when the command channel closes or the dispatch loop is gone, so
 /// the two always end together.
 pub(crate) async fn route_commands(
     mut commands: mpsc::UnboundedReceiver<Envelope>,
     work: mpsc::UnboundedSender<Envelope>,
     jobs: Jobs,
+    mut on_cancel: impl FnMut(JobId),
 ) {
     while let Some(mut envelope) = commands.recv().await {
         if let Envelope::Run {
@@ -226,6 +230,7 @@ pub(crate) async fn route_commands(
                 if let Ok(mut jobs) = jobs.lock() {
                     jobs.cancel(*job);
                 }
+                on_cancel(*job);
                 continue;
             }
             if let Some(job) = command.job() {

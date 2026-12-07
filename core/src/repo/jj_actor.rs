@@ -1,13 +1,25 @@
 //! The jj repository actor.
 //!
-//! One thread, one current-thread tokio runtime (jj-lib's async APIs need a
-//! runtime; its types are not `Send`, so they cannot cross to a pool), and one
-//! owner for the workspaces and the repo at head. Commands arrive on a channel
-//! and are answered in order, which is why mutations serialize without a queue
-//! and why a fetch can no longer overlap one.
+//! Two lanes, each a thread with a current-thread tokio runtime (jj-lib's
+//! async APIs need a runtime, and its futures and transactions aren't `Send`,
+//! so they can't go to a pool), running the same [`Actor`] code:
+//!
+//! - the **reader** answers reads (diffs, graph walks, details, history) and
+//!   watches the repository. It never takes jj's working-copy lock and never
+//!   writes an operation of its own.
+//! - the **writer** runs everything that writes ([`Lane::Write`]): snapshots,
+//!   mutations, fetches, CLI runs, in the order they came. A push waiting on
+//!   the network or a signer waiting on a prompt holds up only this lane.
+//!
+//! A read sees the repo at one operation, before or after a concurrent write,
+//! never a mix, so reads may run alongside anything. Writers stay in order:
+//! two snapshots racing would fork `@`, and `seen_op` assumes a mutation lands
+//! on what the user saw. The lanes share [`Shared`] so the frontend still
+//! hears about each operation once, and not before the writer that wrote it
+//! has finished.
 
 use std::path::PathBuf;
-use std::sync::Arc;
+use std::sync::{Arc, Mutex};
 
 use anyhow::{Context as _, Result};
 use jj_lib::{
@@ -79,42 +91,258 @@ pub(super) fn spawn(
             // the thread would only see the cancel once there was nothing
             // left to cancel.
             let jobs: Jobs = Jobs::default();
+            let queue = Arc::new(WriteQueue::new(id.clone(), events.clone()));
             let (work_tx, work_rx) = mpsc::unbounded_channel();
+            let (read_tx, read_rx) = mpsc::unbounded_channel();
             let router_jobs = jobs.clone();
+            let router_queue = queue.clone();
+            // The lanes split here too, where nothing blocks: a writer's job
+            // waits its turn in `queue`, and a cancel takes it out and answers
+            // for it while the job ahead of it still runs.
             let router = std::thread::Builder::new()
                 .name("diffui-repo-router".to_owned())
                 .spawn(move || {
-                    futures::executor::block_on(route_commands(commands, work_tx, router_jobs))
+                    let cancels = router_queue.clone();
+                    futures::executor::block_on(futures::future::join(
+                        route_commands(commands, work_tx, router_jobs, move |job| {
+                            cancels.cancel(job)
+                        }),
+                        split_lanes(work_rx, read_tx, router_queue),
+                    ));
                 });
             if let Err(error) = router {
                 tracing::error!(%error, "failed to spawn the repository command reader");
                 return;
             }
-            runtime.block_on(async move {
-                Actor {
-                    id,
-                    events,
-                    settings,
-                    workspace: None,
-                    repo: None,
-                    op_head: None,
-                    sides: None,
-                    jobs,
-                    stale_notice: None,
-                    refresh_mode: None,
-                    shim: crate::job_shim::JobShim::new().map(Arc::new),
-                }
-                .run(work_rx)
-                .await;
-            });
+            let shared = Arc::new(Mutex::new(Shared::default()));
+            let mut writer = Actor::new(
+                id.clone(),
+                events.clone(),
+                settings.clone(),
+                jobs.clone(),
+                shared.clone(),
+                Role::Writer,
+            );
+            let writer = std::thread::Builder::new()
+                .name(format!("diffui-repo-{}-writer", id.0))
+                .spawn(move || {
+                    let runtime = tokio::runtime::Builder::new_current_thread()
+                        .enable_all()
+                        .build();
+                    let runtime = match runtime {
+                        Ok(runtime) => runtime,
+                        Err(error) => {
+                            tracing::error!(%error, "failed to build the repository writer's runtime");
+                            queue.close();
+                            return;
+                        }
+                    };
+                    while let Some(envelope) = queue.pop() {
+                        if !runtime.block_on(writer.handle(envelope)) {
+                            break;
+                        }
+                    }
+                    queue.close();
+                });
+            if let Err(error) = writer {
+                tracing::error!(%error, "failed to spawn the repository writer thread");
+                return;
+            }
+            let reader = Actor::new(id, events, settings, jobs, shared, Role::Reader);
+            runtime.block_on(reader.run(read_rx));
         });
     if let Err(error) = spawned {
         tracing::error!(%error, "failed to spawn the repository actor thread");
     }
 }
 
+/// Which lane a command runs on.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum Lane {
+    Read,
+    Write,
+}
+
+/// Everything that writes, or whose answer must follow the writes sent
+/// before it, goes to the writer, in the order it came. `BookmarkCheck` only
+/// reads, but its answer decides whether a mutation sent after it runs, so it
+/// has to see every writer queued before it. `SetRefreshMode` changes how the
+/// writers after it treat a stale checkout.
+fn lane(command: &Command) -> Lane {
+    match command {
+        Command::Snapshot { .. }
+        | Command::Mutate { .. }
+        | Command::Fetch { .. }
+        | Command::RunCli { .. }
+        | Command::BookmarkCheck { .. }
+        | Command::SetRefreshMode { .. } => Lane::Write,
+        _ => Lane::Read,
+    }
+}
+
+enum Role {
+    Reader,
+    Writer,
+}
+
+/// Send each routed envelope down its lane: the writer's commands into
+/// `queue`, in order, and everything else to the reader. A shutdown goes to
+/// both.
+async fn split_lanes(
+    mut routed: mpsc::UnboundedReceiver<Envelope>,
+    reader: mpsc::UnboundedSender<Envelope>,
+    queue: Arc<WriteQueue>,
+) {
+    while let Some(envelope) = routed.recv().await {
+        match envelope {
+            Envelope::Shutdown => {
+                let _ = reader.send(Envelope::Shutdown);
+                break;
+            }
+            Envelope::Run { ref command, .. } if lane(command) == Lane::Write => {
+                queue.push(envelope);
+            }
+            envelope => {
+                if reader.send(envelope).is_err() {
+                    break;
+                }
+            }
+        }
+    }
+    queue.push(Envelope::Shutdown);
+}
+
+/// The writer's commands waiting their turn. A cancel takes its job out and
+/// answers `Cancelled` at once, rather than when the writer gets to it.
+struct WriteQueue {
+    id: RepoId,
+    events: mpsc::UnboundedSender<Event>,
+    state: Mutex<WriteQueueState>,
+    ready: std::sync::Condvar,
+}
+
+#[derive(Default)]
+struct WriteQueueState {
+    waiting: std::collections::VecDeque<Envelope>,
+    closed: bool,
+}
+
+impl WriteQueue {
+    fn new(id: RepoId, events: mpsc::UnboundedSender<Event>) -> Self {
+        Self {
+            id,
+            events,
+            state: Mutex::default(),
+            ready: std::sync::Condvar::new(),
+        }
+    }
+
+    fn state(&self) -> std::sync::MutexGuard<'_, WriteQueueState> {
+        self.state
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+    }
+
+    fn push(&self, envelope: Envelope) {
+        // A cancel that came in before its job got here raised the flag but
+        // found nothing to take out.
+        if let Envelope::Run {
+            command,
+            ticket: Some(ticket),
+            ..
+        } = &envelope
+            && ticket.flag().is_cancelled()
+            && let Some(job) = command.job()
+        {
+            drop(envelope);
+            self.cancelled(job);
+            return;
+        }
+        let mut state = self.state();
+        if state.closed {
+            return;
+        }
+        state.waiting.push_back(envelope);
+        self.ready.notify_one();
+    }
+
+    /// The next envelope, waiting for one; `None` once the queue is closed.
+    fn pop(&self) -> Option<Envelope> {
+        let mut state = self.state();
+        loop {
+            if let Some(envelope) = state.waiting.pop_front() {
+                return Some(envelope);
+            }
+            if state.closed {
+                return None;
+            }
+            state = self
+                .ready
+                .wait(state)
+                .unwrap_or_else(std::sync::PoisonError::into_inner);
+        }
+    }
+
+    /// Answer `job` now if it's still waiting. One the writer already took
+    /// sees its flag instead.
+    fn cancel(&self, job: JobId) {
+        let mut state = self.state();
+        let Some(index) = state.waiting.iter().position(|envelope| {
+            matches!(envelope, Envelope::Run { command, .. } if command.job() == Some(job))
+        }) else {
+            return;
+        };
+        let envelope = state.waiting.remove(index);
+        drop(state);
+        // The ticket goes before the answer, as when a job ends.
+        drop(envelope);
+        self.cancelled(job);
+    }
+
+    fn cancelled(&self, job: JobId) {
+        let _ = self
+            .events
+            .send(Event::new(self.id.clone(), Payload::Cancelled { job }));
+    }
+
+    /// The writer is gone: drop what waits and refuse what comes.
+    fn close(&self) {
+        let mut state = self.state();
+        state.closed = true;
+        state.waiting.clear();
+        self.ready.notify_all();
+    }
+}
+
+/// What the two lanes of one repository share.
+#[derive(Default)]
+struct Shared {
+    /// The op heads the frontend was last told of, or was going to be: what a
+    /// new head is compared against before it is announced.
+    op_head: Option<String>,
+    /// The writer's job in flight. While there is one, the reader doesn't
+    /// announce new heads: they may be that job's own operation, which the
+    /// frontend hears about from its terminal event, and the writer announces
+    /// anything else when it finishes.
+    writing: Option<JobId>,
+    /// The repo the writer left at head, so the reader reads from it rather
+    /// than loading the same operation's index again. Never the other way:
+    /// the writer's repo carries its signing setup, the reader's doesn't.
+    written: Option<Arc<ReadonlyRepo>>,
+    /// Bumped whenever the writer reloads the jj config, so the reader
+    /// reopens its workspace with the new settings too.
+    settings_epoch: u64,
+}
+
 struct Actor {
     id: RepoId,
+    role: Role,
+    shared: Arc<Mutex<Shared>>,
+    /// The [`Shared::settings_epoch`] this lane's workspace was opened at.
+    settings_epoch: u64,
+    /// The operation the writer's current job wrote, when it reports one, so
+    /// finishing the job doesn't announce it as someone else's.
+    own_op: Option<String>,
     events: mpsc::UnboundedSender<Event>,
     settings: SettingsSource,
     workspace: Option<WorkspaceSlot>,
@@ -151,58 +379,123 @@ impl Drop for ProgressRelay {
 type SidesKey = (String, RevisionSelection, DiffBase);
 
 impl Actor {
-    async fn run(&mut self, mut commands: mpsc::UnboundedReceiver<Envelope>) {
+    fn new(
+        id: RepoId,
+        events: mpsc::UnboundedSender<Event>,
+        settings: SettingsSource,
+        jobs: Jobs,
+        shared: Arc<Mutex<Shared>>,
+        role: Role,
+    ) -> Self {
+        // Only the writer runs git or a signer.
+        let shim = match role {
+            Role::Writer => crate::job_shim::JobShim::new().map(Arc::new),
+            Role::Reader => None,
+        };
+        Self {
+            id,
+            role,
+            shared,
+            settings_epoch: 0,
+            own_op: None,
+            events,
+            settings,
+            workspace: None,
+            repo: None,
+            op_head: None,
+            sides: None,
+            jobs,
+            stale_notice: None,
+            refresh_mode: None,
+            shim,
+        }
+    }
+
+    fn shared(&self) -> std::sync::MutexGuard<'_, Shared> {
+        // Nothing panics while holding it, so a poisoned lock still holds
+        // consistent state.
+        self.shared
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+    }
+
+    fn is_writer(&self) -> bool {
+        matches!(self.role, Role::Writer)
+    }
+
+    async fn run(mut self, mut commands: mpsc::UnboundedReceiver<Envelope>) {
         while let Some(envelope) = commands.recv().await {
-            match envelope {
-                Envelope::Shutdown => return,
-                Envelope::Watch(batch) => {
-                    if let Err(message) = catch_panic(self.on_watch(batch)).await {
-                        tracing::error!(repo = %self.id, "the watch handler panicked: {message}");
-                        self.forget_loaded_state();
-                    }
-                }
-                Envelope::Run {
-                    repository,
-                    command,
-                    ticket,
-                } => {
-                    if let Command::SetRefreshMode { mode } = command.as_ref() {
-                        self.refresh_mode = Some(*mode);
-                        continue;
-                    }
-                    // Cancels never reach here; `route_commands` applies them.
-                    let Some(job) = command.job() else { continue };
-                    let span = tracing::info_span!(
-                        "repo_command",
-                        repo = %self.id,
-                        job = job.0,
-                        command = command_name(&command),
-                    );
-                    let (events, id) = (self.events.clone(), self.id.clone());
-                    let emit = |payload| {
-                        let _ = events.send(Event::new(id.clone(), payload));
-                    };
-                    let jobs = self.jobs.clone();
-                    let actor = &mut *self;
-                    let panicked =
-                        run_job(&jobs, job, ticket, span, emit, move |ticket| async move {
-                            #[cfg(feature = "fault-injection")]
-                            super::fault::trip(&repository.root);
-                            actor
-                                .dispatch(&repository, *command, ticket)
-                                .await
-                                .map_err(classify)
-                        })
-                        .await;
-                    if panicked {
-                        self.forget_loaded_state();
-                    }
-                }
-            }
-            if self.events.is_closed() {
+            if !self.handle(envelope).await {
                 return;
             }
         }
+    }
+
+    /// Run one envelope off this actor's lane. Returns whether to go on.
+    async fn handle(&mut self, envelope: Envelope) -> bool {
+        let (repository, command, ticket) = match envelope {
+            Envelope::Shutdown => return false,
+            Envelope::Watch(batch) => {
+                if let Err(message) = catch_panic(self.on_watch(batch)).await {
+                    tracing::error!(repo = %self.id, "the watch handler panicked: {message}");
+                    self.forget_loaded_state();
+                }
+                return !self.events.is_closed();
+            }
+            Envelope::Run {
+                repository,
+                command,
+                ticket,
+            } => (repository, command, ticket),
+        };
+        if !self.is_writer() {
+            let epoch = self.shared().settings_epoch;
+            if epoch != self.settings_epoch {
+                self.settings_epoch = epoch;
+                self.forget_loaded_state();
+            }
+        }
+        if let Command::SetRefreshMode { mode } = command.as_ref() {
+            self.refresh_mode = Some(*mode);
+            return true;
+        }
+        // Cancels never reach here; `route_commands` applies them.
+        let Some(job) = command.job() else {
+            return true;
+        };
+        let span = tracing::info_span!(
+            "repo_command",
+            repo = %self.id,
+            job = job.0,
+            command = command_name(&command),
+        );
+        let (events, id) = (self.events.clone(), self.id.clone());
+        let emit = |payload| {
+            let _ = events.send(Event::new(id.clone(), payload));
+        };
+        let jobs = self.jobs.clone();
+        let started = match self.is_writer() {
+            true => Some(self.begin_write(&repository, job).await),
+            false => None,
+        };
+        let actor = &mut *self;
+        let target = &repository;
+        let panicked = run_job(&jobs, job, ticket, span, emit, move |ticket| async move {
+            #[cfg(feature = "fault-injection")]
+            super::fault::trip(&target.root);
+            actor
+                .dispatch(target, *command, ticket)
+                .await
+                .map_err(classify)
+        })
+        .await;
+        if panicked {
+            self.forget_loaded_state();
+        }
+        if let Some(started) = started {
+            self.finish_write(&repository, started).await;
+        }
+        !self.events.is_closed()
     }
 
     /// A filesystem change. Op-log writes are deduped against the head we last
@@ -221,12 +514,56 @@ impl Actor {
         };
         match jj::read_op_heads(slot.workspace.repo_loader()).await {
             Ok(fingerprint) => {
-                if self.op_head.as_deref() != Some(fingerprint.as_str()) {
-                    self.op_head = Some(fingerprint.clone());
-                    self.emit(Payload::OpHeadChanged { fingerprint });
+                let mut shared = self.shared();
+                if shared.op_head.as_deref() != Some(fingerprint.as_str()) {
+                    shared.op_head = Some(fingerprint.clone());
+                    // The writer's own job announces what it leaves behind.
+                    if shared.writing.is_none() {
+                        drop(shared);
+                        self.emit(Payload::OpHeadChanged { fingerprint });
+                    }
                 }
             }
             Err(error) => tracing::warn!(%error, "failed to read the jj op head"),
+        }
+    }
+
+    /// The op heads as they are on disk now, `None` when they can't be read.
+    async fn fresh_op_heads(&mut self, repository: &Repository) -> Option<String> {
+        let slot = self.slot(repository).ok()?;
+        jj::read_op_heads(slot.workspace.repo_loader()).await.ok()
+    }
+
+    /// A writer's job is about to run: hold the reader's announcements until
+    /// it ends, and note the heads it starts from.
+    async fn begin_write(&mut self, repository: &Repository, job: JobId) -> Option<String> {
+        self.own_op = None;
+        self.shared().writing = Some(job);
+        self.fresh_op_heads(repository).await
+    }
+
+    /// A writer's job ended (its terminal event is out). Record the heads it
+    /// left, hand the reader the repo at them, and announce them if anything
+    /// besides the job's own operation moved them: an operation it left behind
+    /// on failure (a push the remote half took, signing before a cancelled
+    /// push), a CLI run's, or one written outside while the job ran.
+    async fn finish_write(&mut self, repository: &Repository, started: Option<String>) {
+        let now = self.fresh_op_heads(repository).await;
+        let own = self.own_op.take();
+        {
+            let mut shared = self.shared();
+            shared.writing = None;
+            shared.op_head = now.clone();
+            shared.written = self
+                .repo
+                .clone()
+                .filter(|repo| Some(repo.op_id().hex()) == now);
+        }
+        if let Some(fingerprint) = now
+            && Some(&fingerprint) != started.as_ref()
+            && Some(&fingerprint) != own.as_ref()
+        {
+            self.emit(Payload::OpHeadChanged { fingerprint });
         }
     }
 
@@ -238,6 +575,13 @@ impl Actor {
         self.repo = None;
         self.op_head = None;
         self.sides = None;
+        if self.is_writer() {
+            let mut shared = self.shared();
+            shared.written = None;
+            // The reader reopens too: a reload here is new settings, and a
+            // panic may have left anything we handed over half-made.
+            shared.settings_epoch += 1;
+        }
     }
 
     fn emit(&self, payload: Payload) {
@@ -370,34 +714,59 @@ impl Actor {
         {
             return Ok(repo);
         }
-        let repo = match self.repo.clone() {
-            Some(repo) => repo
+        let written = match self.role {
+            Role::Reader => self
+                .shared()
+                .written
+                .clone()
+                .filter(|repo| fingerprint.as_deref() == Some(repo.op_id().hex().as_str())),
+            Role::Writer => None,
+        };
+        let repo = match (written, self.repo.clone()) {
+            (Some(written), _) => written,
+            (None, Some(repo)) => repo
                 .reload_at_head(Some(self.slot(repository)?.workspace.workspace_name()))
                 .await
                 .context("failed to reload the jj repo at head")?,
-            None => self
+            (None, None) => self
                 .slot(repository)?
                 .workspace
                 .load_at_head()
                 .await
                 .context("failed to load the jj repo")?,
         };
-        let previous = self.op_head.replace(repo.op_id().hex());
+        self.op_head = Some(repo.op_id().hex());
         self.repo = Some(repo.clone());
-        if let Some(previous) = previous
-            && Some(&previous) != self.op_head.as_ref()
-        {
-            self.emit(Payload::OpHeadChanged {
-                fingerprint: repo.op_id().hex(),
-            });
-        }
+        self.announce(repo.op_id().hex());
         Ok(repo)
+    }
+
+    /// A head this lane loaded. One the actor hadn't seen yet is someone
+    /// else's operation, told to the frontend once, by whichever of the lanes
+    /// or the watcher sees it first; the very first head the actor learns is
+    /// what the frontend is loading anyway. The writer never announces
+    /// mid-job; it settles what to say when the job ends
+    /// ([`Self::finish_write`]).
+    fn announce(&self, fingerprint: String) {
+        if self.is_writer() {
+            return;
+        }
+        let mut shared = self.shared();
+        if shared.op_head.as_deref() == Some(fingerprint.as_str()) {
+            return;
+        }
+        let first = shared.op_head.replace(fingerprint.clone()).is_none();
+        if !first && shared.writing.is_none() {
+            drop(shared);
+            self.emit(Payload::OpHeadChanged { fingerprint });
+        }
     }
 
     /// Adopt a repo the working-copy lock already produced, so the next read
     /// doesn't reload what we are holding.
     fn adopt(&mut self, repo: Arc<ReadonlyRepo>) {
         self.op_head = Some(repo.op_id().hex());
+        self.own_op = self.op_head.clone();
         self.repo = Some(repo);
     }
 
@@ -408,12 +777,16 @@ impl Actor {
     /// an external operation, which cost a second lock-and-snapshot that could
     /// only report "already up to date". `written` is the repo the work left
     /// at head, kept when the head is still its operation; otherwise the
-    /// cached repo stays only when the head didn't move.
+    /// cached repo stays only when the head didn't move. Its operation is the
+    /// job's own, which finishing the job doesn't announce.
     async fn adopt_written_op(
         &mut self,
         repository: &Repository,
         written: Option<Arc<ReadonlyRepo>>,
     ) {
+        if let Some(written) = &written {
+            self.own_op = Some(written.op_id().hex());
+        }
         let Ok(slot) = self.slot(repository) else {
             self.repo = None;
             self.op_head = None;
@@ -428,18 +801,13 @@ impl Actor {
     }
 
     /// After a CLI run: it may have written operations (or edited the jj
-    /// config), so take the head now rather than waiting on the watcher.
-    /// Announcing it here puts the reload right after the run's exit, and
-    /// the watcher's later signal for the same head dedups against it.
+    /// config), so take the head now rather than waiting on the watcher. The
+    /// run's operations aren't the job's own, so [`Self::finish_write`]
+    /// announces them right after the run's exit, and the watcher's later
+    /// signal for the same head dedups against that.
     async fn notice_cli_writes(&mut self, repository: &Repository) {
-        let before = self.op_head.clone();
         self.reload_settings_if_changed(repository);
         self.adopt_written_op(repository, None).await;
-        if self.op_head != before
-            && let Some(fingerprint) = self.op_head.clone()
-        {
-            self.emit(Payload::OpHeadChanged { fingerprint });
-        }
     }
 
     async fn dispatch(

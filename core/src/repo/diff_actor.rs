@@ -51,7 +51,7 @@ pub(super) fn spawn(
     }
     let jobs: Jobs = Jobs::default();
     let (work_tx, mut work) = mpsc::unbounded_channel();
-    tokio::spawn(route_commands(commands, work_tx, jobs.clone()));
+    tokio::spawn(route_commands(commands, work_tx, jobs.clone(), |_| {}));
     tokio::spawn(async move {
         let mut loaded = Loaded::default();
         while let Some(envelope) = work.recv().await {

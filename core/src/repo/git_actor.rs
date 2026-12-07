@@ -29,7 +29,7 @@ pub(super) fn spawn(
     // names is still running, rather than after it (see `route_commands`).
     let jobs: Jobs = Jobs::default();
     let (work_tx, mut work) = mpsc::unbounded_channel();
-    tokio::spawn(route_commands(commands, work_tx, jobs.clone()));
+    tokio::spawn(route_commands(commands, work_tx, jobs.clone(), |_| {}));
     tokio::spawn(async move {
         while let Some(envelope) = work.recv().await {
             match envelope {
