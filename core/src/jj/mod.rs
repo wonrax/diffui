@@ -51,3 +51,23 @@ pub(crate) use walk::{WorkspaceView, compute_jj_empty_status, walk_jj_with_repo}
 pub(crate) use workspace::{
     SnapshotContext, load_workspace, read_op_heads, resolve_revision, snapshot_working_copy,
 };
+
+/// What of jj-lib may cross threads, which the repository actor's lanes rely
+/// on: a repo pinned at an operation and the settings travel between them;
+/// a workspace may move to the thread that owns it but is never shared.
+/// Transactions and most of jj-lib's futures can't cross at all, which is why
+/// each lane runs its own current-thread runtime.
+#[cfg(test)]
+mod thread_safety {
+    fn send_sync<T: Send + Sync>() {}
+    fn send<T: Send>() {}
+
+    #[test]
+    fn jj_types_cross_threads() {
+        send_sync::<jj_lib::repo::ReadonlyRepo>();
+        send_sync::<std::sync::Arc<jj_lib::repo::ReadonlyRepo>>();
+        send_sync::<jj_lib::repo::RepoLoader>();
+        send_sync::<jj_lib::settings::UserSettings>();
+        send::<jj_lib::workspace::Workspace>();
+    }
+}
