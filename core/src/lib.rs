@@ -17,6 +17,7 @@ pub mod graph_layout;
 pub mod highlights;
 pub mod history;
 pub mod jj;
+pub mod job_shim;
 pub mod media;
 pub mod model;
 pub mod mutations;

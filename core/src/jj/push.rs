@@ -344,6 +344,7 @@ pub(super) fn send_push(
     repo: &mut MutableRepo,
     planned: PlannedPush,
     progress: &LoadProgress,
+    interrupt: &super::Interrupt<'_>,
 ) -> Result<PushOutcome> {
     let PlannedPush {
         remote: remote_name,
@@ -377,9 +378,13 @@ pub(super) fn send_push(
         .context("failed to read git subprocess options")?;
     let askpass = crate::askpass::Scope::new();
     subprocess_options.environment.extend(askpass.environment());
+    interrupt.wrap_git(&mut subprocess_options);
     // Collect the remote sideband (GitHub's "create a pull request" hint + URL)
     // for the activity log, and forward git's transfer progress to the bar.
     let mut callback = CollectingCallback::new(progress.clone());
+    // A git killed by a cancel may have updated some of the remote's refs
+    // already. Its failure keeps jj from recording any of them, so nothing
+    // here claims the push went through; a fetch shows where the remote is.
     let stats = push_refs(
         repo,
         subprocess_options,
@@ -388,8 +393,11 @@ pub(super) fn send_push(
         &mut callback,
         &GitPushOptions::default(),
     )
-    .map_err(|error| askpass.explain(error.into()))
+    .map_err(|error| interrupt.explain(askpass.explain(error.into())))
     .with_context(|| format!("failed to push to {remote_name}"))?;
+    // The remote has the refs now: their record has to be committed, cancel
+    // or not.
+    interrupt.landed();
 
     let mut output = notes;
     output.extend(plan);

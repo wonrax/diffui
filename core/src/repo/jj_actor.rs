@@ -72,31 +72,40 @@ pub(super) fn spawn(
                 }
             };
             super::watch(watch_root, poke);
+            // The command channel is read on a thread of its own, so a cancel
+            // lands while its job is still running. A walk yields at each
+            // batch, but a push, a fetch or a signature blocks this thread
+            // inside jj-lib until the program it runs exits: a reader sharing
+            // the thread would only see the cancel once there was nothing
+            // left to cancel.
+            let jobs: Jobs = Jobs::default();
+            let (work_tx, work_rx) = mpsc::unbounded_channel();
+            let router_jobs = jobs.clone();
+            let router = std::thread::Builder::new()
+                .name("diffui-repo-router".to_owned())
+                .spawn(move || {
+                    futures::executor::block_on(route_commands(commands, work_tx, router_jobs))
+                });
+            if let Err(error) = router {
+                tracing::error!(%error, "failed to spawn the repository command reader");
+                return;
+            }
             runtime.block_on(async move {
-                // Two futures on one thread: one reads the command channel so a
-                // cancel lands while its job is still running, the other runs
-                // the commands. `join!` polls them in the same task, and the
-                // walk yields at each batch, so the reader is never starved.
-                let jobs: Jobs = Jobs::default();
-                let (work_tx, work_rx) = mpsc::unbounded_channel();
-                let router = route_commands(commands, work_tx, jobs.clone());
-                let actor = async {
-                    Actor {
-                        id,
-                        events,
-                        settings,
-                        workspace: None,
-                        repo: None,
-                        op_head: None,
-                        sides: None,
-                        jobs,
-                        stale_notice: None,
-                        refresh_mode: None,
-                    }
-                    .run(work_rx)
-                    .await;
-                };
-                tokio::join!(router, actor);
+                Actor {
+                    id,
+                    events,
+                    settings,
+                    workspace: None,
+                    repo: None,
+                    op_head: None,
+                    sides: None,
+                    jobs,
+                    stale_notice: None,
+                    refresh_mode: None,
+                    shim: crate::job_shim::JobShim::new().map(Arc::new),
+                }
+                .run(work_rx)
+                .await;
             });
         });
     if let Err(error) = spawned {
@@ -123,6 +132,9 @@ struct Actor {
     /// The app's refresh mode, once it has said ([`Command::SetRefreshMode`]).
     /// Until then a stale checkout is handled by jj's setting alone.
     refresh_mode: Option<RefreshMode>,
+    /// What lets a cancel kill the git or signer a job is waiting on, when
+    /// the binary enabled it.
+    shim: Option<Arc<crate::job_shim::JobShim>>,
 }
 
 /// Stops [`Actor::relay_progress`]'s thread when dropped.
@@ -159,11 +171,6 @@ impl Actor {
                     }
                     // Cancels never reach here; `route_commands` applies them.
                     let Some(job) = command.job() else { continue };
-                    // Let the reader run before the job starts. A caller that
-                    // supersedes its own work sends the replacement and the
-                    // cancel together, and a short job can otherwise finish
-                    // without ever yielding — the two futures share a thread.
-                    tokio::task::yield_now().await;
                     let span = tracing::info_span!(
                         "repo_command",
                         repo = %self.id,
@@ -281,6 +288,12 @@ impl Actor {
                     (jj::settings::jj_settings(root)?, Some(stamp))
                 }
                 SettingsSource::Fixed(settings) => ((**settings).clone(), None),
+            };
+            // The signer is fixed when the workspace loads, so it is wrapped
+            // here or not at all.
+            let settings = match &self.shim {
+                Some(shim) => shim.wrap_signing(&settings),
+                None => settings,
             };
             let workspace = jj::load_workspace(&settings, root)?;
             let name = workspace.workspace_name().to_owned();
@@ -523,6 +536,7 @@ impl Actor {
                     allow_immutable,
                     seen_op.as_deref(),
                     seen_wc.as_deref(),
+                    cancel,
                 )
                 .await
             }
@@ -539,8 +553,11 @@ impl Actor {
                 self.reload_settings_if_changed(repository);
                 let (progress, _relay) = self.relay_progress(job);
                 let update_stale = self.update_stale(repository)?;
+                let shim = self.shim.clone();
+                let _armed = shim.as_ref().map(|shim| shim.arm(job, cancel));
+                let interrupt = jj::Interrupt::new(cancel, shim.as_deref());
                 let slot = self.slot_for_lock(repository)?;
-                let (outcome, recovered_stale, written) = {
+                let fetched = {
                     let WorkspaceSlot {
                         workspace,
                         settings,
@@ -554,8 +571,16 @@ impl Actor {
                         update_stale,
                         &target,
                         &progress,
+                        &interrupt,
                     )
-                    .await?
+                    .await
+                };
+                let (outcome, recovered_stale, written) = match fetched {
+                    Err(error) if jj::is_cancelled(&error) => {
+                        self.emit(Payload::Cancelled { job });
+                        return Ok(());
+                    }
+                    fetched => fetched?,
                 };
                 self.adopt_written_op(repository, Some(written)).await;
                 if recovered_stale {
@@ -900,6 +925,7 @@ impl Actor {
         Ok((repo, sides))
     }
 
+    #[allow(clippy::too_many_arguments)]
     async fn mutate(
         &mut self,
         repository: &Repository,
@@ -908,12 +934,16 @@ impl Actor {
         allow_immutable: bool,
         seen_op: Option<&str>,
         seen_wc: Option<&str>,
+        cancel: &CancelFlag,
     ) -> Result<()> {
         self.reload_settings_if_changed(repository);
         let (progress, _relay) = self.relay_progress(job);
         let update_stale = self.update_stale(repository)?;
+        let shim = self.shim.clone();
+        let _armed = shim.as_ref().map(|shim| shim.arm(job, cancel));
+        let interrupt = jj::Interrupt::new(cancel, shim.as_deref());
         let slot = self.slot_for_lock(repository)?;
-        let (outcome, recovered_stale, written) = {
+        let applied = {
             let WorkspaceSlot {
                 workspace,
                 settings,
@@ -931,8 +961,19 @@ impl Actor {
                 allow_immutable,
                 seen_op,
                 seen_wc,
+                &interrupt,
             )
-            .await?
+            .await
+        };
+        let (outcome, recovered_stale, written) = match applied {
+            Err(error) if jj::is_cancelled(&error) => {
+                // Signing before a push commits an operation of its own,
+                // which a cancel during the push leaves in place.
+                self.adopt_written_op(repository, None).await;
+                self.emit(Payload::Cancelled { job });
+                return Ok(());
+            }
+            applied => applied?,
         };
         self.adopt_written_op(repository, Some(written)).await;
         if recovered_stale {

@@ -8,9 +8,14 @@
 //!
 //! For any of that to happen the cancel has to reach the flag *while* the job
 //! is running. That is why an actor reads its command channel on a separate
-//! future from the one dispatching commands: a `Cancel` sitting behind the
-//! command it names on a FIFO channel would only ever be seen after that
-//! command had already finished.
+//! future from the one dispatching commands (the jj actor: a separate thread,
+//! since jj-lib blocks its own while git or a signer runs): a `Cancel` sitting
+//! behind the command it names on a FIFO channel would only ever be seen after
+//! that command had already finished.
+//!
+//! A job blocked inside jj-lib on a program it started (a push, a fetch, a
+//! signature) can't poll anything; [`crate::job_shim`] kills the program
+//! instead, and the job sees the flag once jj-lib hands back the failure.
 
 use std::collections::{HashMap, HashSet};
 use std::sync::Arc;

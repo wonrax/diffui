@@ -140,6 +140,9 @@ pub(crate) enum Action {
     UpdateStaleWorkingCopy,
     /// Revert exactly this jj operation (an activity row's "Revert").
     UndoOperation(activity::ActivityId, String),
+    /// Stop the mutation or fetch an activity row shows (its "Cancel"): a
+    /// signer waiting on a prompt, a push the remote never answers.
+    CancelActivity(activity::ActivityId),
     /// Replace the revset and re-evaluate.
     SetRevset(String),
     /// Re-evaluate the log against whatever is in the revset box.

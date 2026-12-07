@@ -207,18 +207,35 @@ pub(crate) async fn route_commands(
     work: mpsc::UnboundedSender<Envelope>,
     jobs: Jobs,
 ) {
-    while let Some(envelope) = commands.recv().await {
-        if let Envelope::Run { command, .. } = &envelope
-            && let Command::Cancel { job } = command.as_ref()
-        {
-            if let Ok(mut jobs) = jobs.lock() {
-                jobs.cancel(*job);
-            }
-            continue;
+    let cancelled = |envelope: &Envelope| match envelope {
+        Envelope::Run { command, .. } => match command.as_ref() {
+            Command::Cancel { job } => Some(*job),
+            _ => None,
+        },
+        _ => None,
+    };
+    while let Some(first) = commands.recv().await {
+        // Everything already queued, cancels applied first: a caller that
+        // supersedes its own work sends the replacement and the cancel back
+        // to back, and the cancel has to be known by the time the job it
+        // names starts, or a short job just runs.
+        let mut batch = vec![first];
+        while let Ok(envelope) = commands.try_recv() {
+            batch.push(envelope);
         }
-        let shutdown = matches!(envelope, Envelope::Shutdown);
-        if work.send(envelope).is_err() || shutdown {
-            return;
+        if let Ok(mut jobs) = jobs.lock() {
+            for job in batch.iter().filter_map(cancelled) {
+                jobs.cancel(job);
+            }
+        }
+        for envelope in batch {
+            if cancelled(&envelope).is_some() {
+                continue;
+            }
+            let shutdown = matches!(envelope, Envelope::Shutdown);
+            if work.send(envelope).is_err() || shutdown {
+                return;
+            }
         }
     }
 }

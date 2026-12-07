@@ -6,6 +6,7 @@
 
 mod harness;
 
+mod cancel_scenarios;
 mod fetch_parity;
 mod git_scenarios;
 mod history;

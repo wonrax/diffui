@@ -76,6 +76,7 @@ pub(crate) async fn fetch_jj(
     update_stale: bool,
     target: &FetchTarget,
     progress: &LoadProgress,
+    interrupt: &super::Interrupt<'_>,
 ) -> Result<(FetchOutcome, bool, Arc<ReadonlyRepo>)> {
     let workspace_name = workspace.workspace_name().to_owned();
     let workspace_root = workspace.workspace_root().to_owned();
@@ -100,11 +101,11 @@ pub(crate) async fn fetch_jj(
             workspace_name: &workspace_name,
             workspace_root: &workspace_root,
         };
-        return match fetch_locked(&mut locked, &place, target, progress).await {
+        return match fetch_locked(&mut locked, &place, target, progress, interrupt).await {
             Ok((outcome, repo)) => Ok((outcome, attempt > 0, repo)),
             Err(error) => {
                 locked.abandon();
-                Err(error)
+                Err(interrupt.explain(error))
             }
         };
     }
@@ -118,6 +119,7 @@ async fn fetch_locked(
     place: &Place<'_>,
     target: &FetchTarget,
     progress: &LoadProgress,
+    interrupt: &super::Interrupt<'_>,
 ) -> Result<(FetchOutcome, Arc<ReadonlyRepo>)> {
     let ui = Ui::null();
     let settings = place.settings;
@@ -238,10 +240,12 @@ async fn fetch_locked(
         subprocess_options
             .environment
             .extend(crate::git::stall_limit_env());
+        interrupt.wrap_git(&mut subprocess_options);
         let mut fetcher = GitFetch::new(tx.repo_mut(), subprocess_options, &import_options)
             .context("failed to start git fetch")?;
         let mut callback = CollectingCallback::new(progress.clone());
         for (remote, ref_expr) in &remote_ref_exprs {
+            interrupt.check()?;
             fetcher
                 .fetch(remote, ref_expr, &mut callback, None)
                 .map_err(|error| askpass.explain(error.into()))
@@ -305,6 +309,7 @@ async fn fetch_locked(
         .map(|remote| remote.as_symbol().to_string())
         .collect::<Vec<_>>()
         .join(", ");
+    interrupt.commit_point()?;
     let new_repo = tx
         .commit(format!("diffui: fetch from git remote(s) {remotes}"))
         .await

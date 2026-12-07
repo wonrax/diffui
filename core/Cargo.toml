@@ -16,6 +16,14 @@ watcher = ["dep:notify"]
 # integration tests; nothing else should enable it.
 fault-injection = []
 
+# The job shim alone, for the integration tests to point git and the signer
+# at (see `job_shim`). Test-only, like the feature it needs.
+[[bin]]
+name = "diffui-job-shim"
+path = "src/bin/job_shim.rs"
+test = false
+required-features = ["fault-injection"]
+
 # Fetch and checksum the highlights module, then translate it to C and
 # compile it (see build.rs). ureq and sha2 match widgets/build.rs.
 [build-dependencies]

@@ -762,9 +762,21 @@ impl Diffui {
         pending: Pending,
         cx: &mut Cx,
     ) {
+        let mut note = "Canceled".to_owned();
         let activity = match pending {
             Pending::Fetch(activity, _) => activity,
-            Pending::Mutation(pending) | Pending::BookmarkCheck(pending) => pending.activity_id,
+            Pending::Mutation(pending) => {
+                // A git push killed halfway may have moved some of the
+                // remote's refs; nothing local records them, so only a fetch
+                // can tell.
+                if pending.op.pushes() {
+                    note = "Canceled. If the push had started, the remote may have taken \
+                            part of it: fetch to see where it ended up"
+                        .to_owned();
+                }
+                pending.activity_id
+            }
+            Pending::BookmarkCheck(pending) => pending.activity_id,
             Pending::Cli(activity) => {
                 return self.finish_cli_run(tab, job, activity, crate::cli_output::Exit::Cancelled);
             }
@@ -788,11 +800,7 @@ impl Diffui {
             | Pending::DetailCopy(..) => return,
         };
         if let Some(log) = self.activity_log_for(tab) {
-            log.finish(
-                activity,
-                activity::ActivityStatus::Cancelled,
-                Some("Canceled".to_owned()),
-            );
+            log.finish(activity, activity::ActivityStatus::Cancelled, Some(note));
         }
     }
 
@@ -1248,6 +1256,19 @@ impl Diffui {
                 self.start_mutation_op(mutations::MutationOp::Undo {
                     operation_id: Some(operation_id),
                 })
+            }
+            Action::CancelActivity(activity_id) => {
+                // The row finishes when the actor answers `Cancelled` (or
+                // the job's own result, when it was already past the point
+                // where a cancel counts).
+                let Some(state) = self.active_tab_id().and_then(|tab| self.tab_mut(tab)) else {
+                    return;
+                };
+                if let Some(job) = state.jobs.cancellable(activity_id)
+                    && let Some(handle) = &state.handle
+                {
+                    handle.send(diffui_core::Command::Cancel { job });
+                }
             }
             Action::SetRevset(expr) => {
                 self.active_mut().session.revset = expr;

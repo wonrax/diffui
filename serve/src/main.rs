@@ -24,6 +24,14 @@ Usage:
   diffui-serve jj <args>   the jj CLI built in (what typed jj commands run)";
 
 fn main() -> ExitCode {
+    // Started in place of git or a commit signer, so a cancel from the app
+    // can kill it: run it and exit.
+    if let Some(code) = diffui_core::job_shim::run_if_shim() {
+        return ExitCode::from(u8::try_from(code).unwrap_or(1));
+    }
+    if let Ok(exe) = std::env::current_exe() {
+        diffui_core::job_shim::enable(exe);
+    }
     // A typed jj command runs this binary as `jj` (see the core's
     // passthrough): be the jj CLI.
     if let Some(code) = diffui_core::cli::passthrough::jj_main() {

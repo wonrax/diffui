@@ -28,6 +28,7 @@ use jj_lib::{
     workspace::Workspace,
 };
 
+use super::interrupt::Interrupt;
 use super::push::{
     PlannedPush, PushContext, Signed, create_bookmark, forget_bookmark, plan_push, rename_bookmark,
     send_push, sign_commits, sign_plan, untrack_bookmark,
@@ -116,6 +117,7 @@ pub(crate) async fn apply_mutation(
     allow_immutable: bool,
     seen_op: Option<&str>,
     seen_wc: Option<&str>,
+    interrupt: &Interrupt<'_>,
 ) -> Result<(MutationOutcome, bool, Arc<ReadonlyRepo>)> {
     if is_view_only(op) {
         let (outcome, repo) = apply_view_only(
@@ -128,8 +130,10 @@ pub(crate) async fn apply_mutation(
             progress,
             seen_op,
             seen_wc,
+            interrupt,
         )
-        .await?;
+        .await
+        .map_err(|error| interrupt.explain(error))?;
         return Ok((outcome, false, repo));
     }
     // Recovering a stale checkout finishes the lock session the mutation needs,
@@ -148,6 +152,7 @@ pub(crate) async fn apply_mutation(
             allow_immutable,
             seen_op,
             seen_wc,
+            interrupt,
         )
         .await?
         {
@@ -193,10 +198,12 @@ async fn apply_view_only(
     progress: &LoadProgress,
     seen_op: Option<&str>,
     seen_wc: Option<&str>,
+    interrupt: &Interrupt<'_>,
 ) -> Result<(MutationOutcome, Arc<ReadonlyRepo>)> {
     let workspace_name = workspace.workspace_name().to_owned();
     let mut signed: Option<Signed> = None;
     loop {
+        interrupt.check()?;
         let base_repo = workspace
             .repo_loader()
             .load_at_head(Some(&workspace_name))
@@ -245,6 +252,7 @@ async fn apply_view_only(
                             op,
                             seen_op,
                             seen_wc,
+                            interrupt,
                         )
                         .await?,
                     );
@@ -257,7 +265,8 @@ async fn apply_view_only(
                         .map(Signed::note),
                 );
                 planned.notes.extend(signing.skipped_note);
-                let pushed = send_push(&push_context, tx.repo_mut(), planned, progress)?;
+                interrupt.check()?;
+                let pushed = send_push(&push_context, tx.repo_mut(), planned, progress, interrupt)?;
                 output = pushed.output;
                 bookmarks = pushed.bookmarks;
                 partial_failure = pushed.partial_failure;
@@ -285,6 +294,9 @@ async fn apply_view_only(
         // point git's `HEAD` at a renewed `@`'s parent.
         super::colocate::sync_git_after_transaction(tx.repo_mut(), &workspace_name, repo_root)
             .await?;
+        // A push that went out already settled this; a bookmark change alone
+        // may still stop here.
+        interrupt.commit_point()?;
         let new_repo = tx
             .commit(format!("diffui: {message}"))
             .await
@@ -430,6 +442,7 @@ async fn sign_before_push(
     op: &MutationOp,
     seen_op: Option<&str>,
     seen_wc: Option<&str>,
+    interrupt: &Interrupt<'_>,
 ) -> Result<Signed> {
     let workspace_name = workspace.workspace_name().to_owned();
     let repo_loader = workspace.repo_loader().clone();
@@ -456,8 +469,10 @@ async fn sign_before_push(
             op,
             seen_op,
             seen_wc,
+            interrupt,
         )
-        .await;
+        .await
+        .map_err(|error| interrupt.explain(error));
         if result.is_err() {
             locked.abandon();
         }
@@ -467,6 +482,7 @@ async fn sign_before_push(
 }
 
 /// The body of [`sign_before_push`], with the lock held.
+#[allow(clippy::too_many_arguments)]
 async fn sign_locked(
     locked: &mut LockedWorkingCopy<'_>,
     settings: &UserSettings,
@@ -475,6 +491,7 @@ async fn sign_locked(
     op: &MutationOp,
     seen_op: Option<&str>,
     seen_wc: Option<&str>,
+    interrupt: &Interrupt<'_>,
 ) -> Result<Signed> {
     let base_repo = locked.repo.clone();
     let place = Place {
@@ -534,6 +551,7 @@ async fn sign_locked(
     }
     renew_immutable_working_copy(&place, tx.repo_mut()).await?;
     super::colocate::sync_git_after_transaction(tx.repo_mut(), workspace_name, repo_root).await?;
+    interrupt.commit_point()?;
     let new_repo = tx
         .commit("diffui: sign commits before push")
         .await
@@ -550,6 +568,9 @@ async fn sign_locked(
         .with_context(|| format!("failed to load new working-copy commit {}", new_wc_id.hex()))?;
     locked.check_out(&new_wc_commit).await?;
     locked.finish(new_repo.op_id().clone()).await?;
+    // The signatures are kept (as the CLI keeps them when the push then
+    // fails); the push that follows may still be cancelled.
+    interrupt.reopen();
     Ok(signed)
 }
 
@@ -588,6 +609,7 @@ async fn apply_mutation_attempt(
     allow_immutable: bool,
     seen_op: Option<&str>,
     seen_wc: Option<&str>,
+    interrupt: &Interrupt<'_>,
 ) -> Result<Option<(MutationOutcome, Arc<ReadonlyRepo>)>> {
     let workspace_name = workspace.workspace_name().to_owned();
     let repo_loader = workspace.repo_loader().clone();
@@ -616,6 +638,7 @@ async fn apply_mutation_attempt(
         allow_immutable,
         seen_op,
         seen_wc,
+        interrupt,
     )
     .await;
     match result {
@@ -626,7 +649,7 @@ async fn apply_mutation_attempt(
             // the checkout pointing at an operation the repo has moved past
             // and jj then reports `@` as divergent.
             locked.abandon();
-            Err(error)
+            Err(interrupt.explain(error))
         }
     }
 }
@@ -645,6 +668,7 @@ async fn mutate_locked(
     allow_immutable: bool,
     seen_op: Option<&str>,
     seen_wc: Option<&str>,
+    interrupt: &Interrupt<'_>,
 ) -> Result<(MutationOutcome, Arc<ReadonlyRepo>)> {
     let base_repo = locked.repo.clone();
     let workspace_name = workspace_name.to_owned();
@@ -711,6 +735,9 @@ async fn mutate_locked(
     if fold_working_copy(&mut tx, locked, &place).await?
         && (op_plan.is_some() || restore_target.is_some())
     {
+        // Past this a cancel is ignored: an undo is quick, and stopping it
+        // after its snapshot landed would leave the lock behind that op.
+        interrupt.commit_point()?;
         tx.set_is_snapshot(true);
         let snapped = tx
             .commit("snapshot working copy")
@@ -1377,6 +1404,7 @@ async fn mutate_locked(
         None => format!("diffui: {message}"),
     };
     tx.set_attribute("args".to_owned(), args);
+    interrupt.commit_point()?;
     let new_repo = tx
         .commit(description)
         .await

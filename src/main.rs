@@ -214,6 +214,14 @@ const WINDOW_STATE_DEBOUNCE: Duration = Duration::from_millis(400);
 const RECENT_REPOS_MAX: usize = 12;
 
 fn main() {
+    // Started in place of git or a commit signer, so a cancel can kill it:
+    // run it and exit. First, since git's environment names askpass too.
+    if let Some(code) = diffui_core::job_shim::run_if_shim() {
+        std::process::exit(code);
+    }
+    if let Ok(exe) = std::env::current_exe() {
+        diffui_core::job_shim::enable(exe);
+    }
     // Started by git or ssh to ask for a credential: relay it and exit.
     if let Some(code) = diffui_core::askpass::run_helper() {
         std::process::exit(code);
@@ -1312,6 +1320,15 @@ impl JobTable {
     /// The mutation the actor is running: one at a time per tab.
     pub(crate) fn mutation(&self) -> Option<JobId> {
         self.find(|pending| matches!(pending, Pending::Mutation(_)))
+    }
+
+    /// The mutation or fetch `activity` shows, which its row can cancel.
+    pub(crate) fn cancellable(&self, activity: activity::ActivityId) -> Option<JobId> {
+        self.find(|pending| match pending {
+            Pending::Fetch(shown, _) => *shown == activity,
+            Pending::Mutation(pending) => pending.activity_id == activity,
+            _ => false,
+        })
     }
 }
 

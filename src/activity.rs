@@ -1189,6 +1189,24 @@ fn activity_header(
     };
     match activity.status {
         ActivityStatus::Running => {
+            // A mutation or a fetch can be stopped: the signer it waits on,
+            // the git it runs. Always shown, since a stuck one is exactly
+            // when it's wanted.
+            if ui.active().jobs.cancellable(activity.id).is_some() {
+                let cancel = row_button(
+                    look,
+                    ("activity-cancel", activity.id.0),
+                    Some(icons::CLOSE),
+                    "Cancel",
+                    ui::Variant::Ghost,
+                    Action::CancelActivity(activity.id),
+                    cx,
+                );
+                trailing.push((
+                    Aligned::glyph(cancel, SMALL_BUTTON),
+                    button_width("Cancel", true),
+                ));
+            }
             if !determinate && loaded > 0 {
                 // Indeterminate but counting (the jj lazy walk has no known
                 // total): surface the running count.
