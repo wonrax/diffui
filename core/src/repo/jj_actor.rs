@@ -164,6 +164,7 @@ impl Actor {
                 Envelope::Run {
                     repository,
                     command,
+                    ticket,
                 } => {
                     if let Command::SetRefreshMode { mode } = command.as_ref() {
                         self.refresh_mode = Some(*mode);
@@ -183,15 +184,16 @@ impl Actor {
                     };
                     let jobs = self.jobs.clone();
                     let actor = &mut *self;
-                    let panicked = run_job(&jobs, job, span, emit, move |ticket| async move {
-                        #[cfg(feature = "fault-injection")]
-                        super::fault::trip(&repository.root);
-                        actor
-                            .dispatch(&repository, *command, ticket)
-                            .await
-                            .map_err(classify)
-                    })
-                    .await;
+                    let panicked =
+                        run_job(&jobs, job, ticket, span, emit, move |ticket| async move {
+                            #[cfg(feature = "fault-injection")]
+                            super::fault::trip(&repository.root);
+                            actor
+                                .dispatch(&repository, *command, ticket)
+                                .await
+                                .map_err(classify)
+                        })
+                        .await;
                     if panicked {
                         self.forget_loaded_state();
                     }

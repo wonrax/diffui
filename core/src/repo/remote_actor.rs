@@ -109,7 +109,9 @@ pub(super) fn spawn(
                     }
                     // The watch runs over there, with the real actor.
                     Some(Envelope::Watch(_)) => {}
-                    Some(Envelope::Run { repository, command }) => {
+                    Some(Envelope::Run {
+                        repository, command, ..
+                    }) => {
                         if let Some(job) = command.job() {
                             out.insert(job);
                         }

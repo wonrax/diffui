@@ -105,17 +105,19 @@ pub(crate) async fn catch_panic<F: Future>(work: F) -> Result<F::Output, String>
         })
 }
 
-/// Run one command's job, the part every actor shares: register its cancel
-/// flag, answer `Cancelled` without starting when a cancel got there first,
-/// and turn an error or a panic into `Failed`. `work` gets the job's ticket;
-/// dropping it ends the job, so work that detaches onto a thread of its own
-/// moves the ticket there and sends its own terminal event.
+/// Run one command's job, the part every actor shares: answer `Cancelled`
+/// without starting when a cancel got there first, and turn an error or a
+/// panic into `Failed`. `ticket` is the one [`route_commands`] took for the
+/// job (registered here when there is none). `work` gets it; dropping it ends
+/// the job, so work that detaches onto a thread of its own moves the ticket
+/// there and sends its own terminal event.
 ///
 /// Returns whether `work` panicked, so an actor holding loaded state can drop
 /// what the panic may have left half-updated.
 pub(crate) async fn run_job<Fut>(
     jobs: &Jobs,
     job: JobId,
+    ticket: Option<JobTicket>,
     span: tracing::Span,
     emit: impl Fn(Payload),
     work: impl FnOnce(JobTicket) -> Fut,
@@ -124,7 +126,7 @@ where
     Fut: Future<Output = Result<(), RepoError>>,
 {
     use tracing::Instrument as _;
-    let ticket = JobTicket::begin(jobs, job);
+    let ticket = ticket.unwrap_or_else(|| JobTicket::begin(jobs, job));
     // A caller that supersedes its own work sends the cancel right behind the
     // replacement, so on a busy actor most superseded jobs are cancelled before
     // their turn. Running them anyway queued one full diff per row an arrow
@@ -184,6 +186,9 @@ pub(crate) enum Envelope {
         repository: Repository,
         /// Boxed: a mutation's command is far larger than the control traffic.
         command: Box<Command>,
+        /// The job's place in the cancel registry, taken by
+        /// [`route_commands`] when it accepts the command. `None` until then.
+        ticket: Option<JobTicket>,
     },
     Watch(WatchBatch),
     Shutdown,
@@ -200,6 +205,11 @@ pub(crate) type Jobs = Arc<Mutex<CancelRegistry>>;
 /// finished, which is no cancellation at all — so cancels are applied here, as
 /// they arrive, and everything else is forwarded in order to the dispatch loop.
 ///
+/// Each job's ticket is taken here, as its command is accepted, and travels
+/// with it. A cancel always comes in behind its command, so it finds the flag
+/// live whether the job is running, still queued, or waiting its turn out of
+/// order behind some other job.
+///
 /// Returns when the command channel closes or the dispatch loop is gone, so
 /// the two always end together.
 pub(crate) async fn route_commands(
@@ -207,35 +217,24 @@ pub(crate) async fn route_commands(
     work: mpsc::UnboundedSender<Envelope>,
     jobs: Jobs,
 ) {
-    let cancelled = |envelope: &Envelope| match envelope {
-        Envelope::Run { command, .. } => match command.as_ref() {
-            Command::Cancel { job } => Some(*job),
-            _ => None,
-        },
-        _ => None,
-    };
-    while let Some(first) = commands.recv().await {
-        // Everything already queued, cancels applied first: a caller that
-        // supersedes its own work sends the replacement and the cancel back
-        // to back, and the cancel has to be known by the time the job it
-        // names starts, or a short job just runs.
-        let mut batch = vec![first];
-        while let Ok(envelope) = commands.try_recv() {
-            batch.push(envelope);
-        }
-        if let Ok(mut jobs) = jobs.lock() {
-            for job in batch.iter().filter_map(cancelled) {
-                jobs.cancel(job);
-            }
-        }
-        for envelope in batch {
-            if cancelled(&envelope).is_some() {
+    while let Some(mut envelope) = commands.recv().await {
+        if let Envelope::Run {
+            command, ticket, ..
+        } = &mut envelope
+        {
+            if let Command::Cancel { job } = command.as_ref() {
+                if let Ok(mut jobs) = jobs.lock() {
+                    jobs.cancel(*job);
+                }
                 continue;
             }
-            let shutdown = matches!(envelope, Envelope::Shutdown);
-            if work.send(envelope).is_err() || shutdown {
-                return;
+            if let Some(job) = command.job() {
+                *ticket = Some(JobTicket::begin(&jobs, job));
             }
+        }
+        let shutdown = matches!(envelope, Envelope::Shutdown);
+        if work.send(envelope).is_err() || shutdown {
+            return;
         }
     }
 }
@@ -308,6 +307,7 @@ impl RepoHandle {
         let _ = self.tx.send(Envelope::Run {
             repository: self.repository.clone(),
             command: Box::new(command),
+            ticket: None,
         });
     }
 }

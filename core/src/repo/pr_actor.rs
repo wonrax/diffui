@@ -51,14 +51,16 @@ pub(super) fn spawn(
                 Envelope::Shutdown => return,
                 // Nothing on the local filesystem describes a pull request.
                 Envelope::Watch(_) => {}
-                Envelope::Run { command, .. } => {
+                Envelope::Run {
+                    command, ticket, ..
+                } => {
                     let Some(job) = command.job() else { continue };
                     let span = tracing::info_span!("pr_command", repo = %id, job = job.0);
                     let emit = |payload| {
                         let _ = events.send(Event::new(id.clone(), payload));
                     };
                     let (id, spec, events, info) = (&id, &spec, &events, &mut info);
-                    run_job(&jobs, job, span, emit, |ticket| async move {
+                    run_job(&jobs, job, ticket, span, emit, |ticket| async move {
                         match provider {
                             Some(provider) => {
                                 run(id, provider, spec, info, *command, ticket.flag(), events).await

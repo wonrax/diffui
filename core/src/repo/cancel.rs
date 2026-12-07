@@ -38,18 +38,20 @@ impl CancelFlag {
     }
 }
 
-/// The live flags of an actor's in-flight jobs, plus the cancels that arrived
-/// before the job they name got its turn.
+/// The live flags of an actor's accepted jobs (running or still queued: a
+/// job is begun when its command is routed, not when it runs), plus the
+/// cancels that arrived before the command they name.
 #[derive(Debug, Default)]
 pub struct CancelRegistry {
     flags: HashMap<JobId, CancelFlag>,
-    /// Cancels for jobs still queued behind the one running. A caller that
-    /// supersedes its own work sends the replacement and the cancel back to
-    /// back, so this is the common case, not the race.
+    /// Cancels for jobs not accepted yet. A cancel comes in behind its command
+    /// on the same channel, so this is only for a command still in another
+    /// hop's hands (a relay); it is applied when the job begins.
     early: HashSet<JobId>,
-    /// The highest job this actor has started. Job ids are minted process-wide
-    /// and monotonic, so an early cancel at or below this names a job that has
-    /// already run and can be dropped instead of held forever.
+    /// The highest job this actor has accepted. Job ids are minted
+    /// process-wide and monotonic, and every accepted job holds a flag until
+    /// it finishes, so a cancel at or below this without a flag names a job
+    /// that has already finished, whatever order the jobs ran in.
     highest_begun: JobId,
 }
 
@@ -70,8 +72,8 @@ impl CancelRegistry {
     pub fn cancel(&mut self, job: JobId) {
         match self.flags.get(&job) {
             Some(flag) => flag.cancel(),
-            // Nothing older than the newest job we've started can still be
-            // waiting, so a cancel down there is simply late.
+            // Every accepted job up to the newest still holds its flag, so
+            // a cancel down there is simply late.
             None if job > self.highest_begun => {
                 self.early.insert(job);
             }
@@ -91,11 +93,12 @@ impl CancelRegistry {
     }
 }
 
-/// A started job's place in its actor's [`CancelRegistry`]: a `Cancel` for the
-/// job reaches [`flag`](Self::flag) for as long as the ticket lives, and
-/// dropping it finishes the job. Work the actor hands to a thread of its own
-/// takes the ticket along, so a cancel still lands after the actor has moved
-/// on to the next command.
+/// An accepted job's place in its actor's [`CancelRegistry`]: a `Cancel` for
+/// the job reaches [`flag`](Self::flag) for as long as the ticket lives, and
+/// dropping it finishes the job. Taken when the command is routed and carried
+/// with it, so a queued job is cancellable too; work handed to a thread of its
+/// own takes the ticket along, so a cancel still lands after the actor has
+/// moved on to the next command.
 #[derive(Debug)]
 pub(crate) struct JobTicket {
     jobs: Jobs,

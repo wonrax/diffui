@@ -52,13 +52,14 @@ pub(super) fn spawn(
                 Envelope::Run {
                     repository,
                     command,
+                    ticket,
                 } => {
                     let Some(job) = command.job() else { continue };
                     let span = tracing::info_span!("repo_command", repo = %id, job = job.0);
                     let emit = |payload| {
                         let _ = events.send(Event::new(id.clone(), payload));
                     };
-                    run_job(&jobs, job, span, emit, |ticket| async move {
+                    run_job(&jobs, job, ticket, span, emit, |ticket| async move {
                         #[cfg(feature = "fault-injection")]
                         super::fault::trip(&repository.root);
                         for payload in run(&repository, *command, ticket.flag()).await {
