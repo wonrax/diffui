@@ -222,11 +222,22 @@ fn secure_config_file(
 }
 
 /// A cheap fingerprint of every jj config file the settings were built from:
-/// path, size and mtime, plus the pointer files that decide which files those
-/// are. Comparing two stamps is a handful of `stat`s, cheap enough to pay
-/// before every mutation and refresh.
+/// path, where its symlinks lead, size and mtime, plus the pointer files that
+/// decide which files those are. The symlink target is what moves when a file
+/// is managed from the Nix store (home-manager): every store file has the same
+/// mtime, so a same-size edit would otherwise go unnoticed. Comparing two
+/// stamps is a handful of `stat`s, cheap enough to pay before every mutation
+/// and refresh.
 #[derive(Debug, Clone, PartialEq, Eq, Default)]
-pub struct JjConfigStamp(Vec<(PathBuf, Option<(u64, std::time::SystemTime)>)>);
+pub struct JjConfigStamp(Vec<StampedFile>);
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+struct StampedFile {
+    path: PathBuf,
+    /// The file at the end of its symlinks.
+    target: Option<PathBuf>,
+    size_and_mtime: Option<(u64, std::time::SystemTime)>,
+}
 
 pub(crate) fn jj_config_stamp(repo_root: &Path) -> JjConfigStamp {
     JjConfigStamp(
@@ -234,10 +245,14 @@ pub(crate) fn jj_config_stamp(repo_root: &Path) -> JjConfigStamp {
             .watched()
             .into_iter()
             .map(|path| {
-                let meta = std::fs::metadata(&path)
+                let size_and_mtime = std::fs::metadata(&path)
                     .ok()
                     .and_then(|meta| Some((meta.len(), meta.modified().ok()?)));
-                (path, meta)
+                StampedFile {
+                    target: std::fs::canonicalize(&path).ok(),
+                    path,
+                    size_and_mtime,
+                }
             })
             .collect(),
     )
@@ -712,6 +727,39 @@ mod config_layering_tests {
             "[ui]\n",
         );
         assert_ne!(second, stamp(), "a new conf.d file moves the stamp");
+    }
+
+    /// A home-manager switch repoints the config's symlink at another store
+    /// file with the same mtime, often the same size: the stamp still moves.
+    #[test]
+    #[cfg(unix)]
+    fn the_config_stamp_notices_a_symlink_swap() {
+        let root = scratch_dir("config-stamp-symlink");
+        let home = root.join("home");
+        let repo = root.join("repo");
+        std::fs::create_dir_all(repo.join(".jj").join("repo")).expect("create repo dir");
+        let store = |name: &str, body: &str| {
+            let file = write_file(root.join("store").join(name).join("config.toml"), body);
+            let epoch = std::time::SystemTime::UNIX_EPOCH + std::time::Duration::from_secs(1);
+            std::fs::File::options()
+                .write(true)
+                .open(&file)
+                .and_then(|handle| handle.set_modified(epoch))
+                .expect("pin the store file's mtime");
+            file
+        };
+        let old = store("aaa", "[signing]\nbehavior = \"own\"\n");
+        let new = store("bbb", "[signing]\nbehavior = \"own\"\n");
+        let link = home.join(".config").join("jj").join("config.toml");
+        std::fs::create_dir_all(link.parent().unwrap()).expect("create config dir");
+        std::os::unix::fs::symlink(&old, &link).expect("link the config");
+        let vars = [("HOME", utf8(&home))];
+        let stamp = || probe(&repo, &vars, &[]).get("stamp").to_owned();
+
+        let first = stamp();
+        std::fs::remove_file(&link).expect("unlink");
+        std::os::unix::fs::symlink(&new, &link).expect("relink the config");
+        assert_ne!(first, stamp(), "a repointed symlink moves the stamp");
     }
 
     /// The defaults are jj-cli's shipped config, not copies of it: what a
