@@ -324,6 +324,9 @@ pub struct Session {
     graph_job: Option<GraphJob>,
     diff_job: Option<DiffJob>,
     snapshot_job: Option<(JobId, RefreshOrigin)>,
+    /// A cold load waits on [`Self::snapshot_job`]: the walk and the working
+    /// copy's diff start once it ends, so they read what it recorded.
+    cold_load_pending: bool,
     /// The sweep in flight, with the graph job whose rows it addresses.
     empty_status_job: Option<(JobId, JobId)>,
     /// The rows the sweep has yet to ask about, sent a chunk at a time.
@@ -912,6 +915,32 @@ impl Session {
         self.request_snapshot(RefreshOrigin::Focus, DiskSync::Sync)
     }
 
+    /// Open the repository afresh: snapshot the disk into `@`, then walk the
+    /// graph from scratch and load `@`'s diff.
+    ///
+    /// The walk waits for the snapshot. The actor answers reads alongside its
+    /// writes, so sent together the walk could read the operation before the
+    /// snapshot, and the snapshot's answer would then call the rows behind and
+    /// walk them all again.
+    pub fn cold_load(&mut self) -> Vec<Effect> {
+        let effects = self.snapshot(RefreshOrigin::Focus);
+        if effects.is_empty() && self.snapshot_job.is_none() {
+            // No snapshot to wait on: a source without a graph.
+            return self.start_cold_load();
+        }
+        // Either the one just sent or one already in flight, which this
+        // refresh was folded behind.
+        self.cold_load_pending = true;
+        effects
+    }
+
+    fn start_cold_load(&mut self) -> Vec<Effect> {
+        self.cold_load_pending = false;
+        let mut effects = self.load_diff(RevisionSelection::WorkingCopy);
+        effects.extend(self.load_graph(true));
+        effects
+    }
+
     fn request_snapshot(&mut self, origin: RefreshOrigin, disk: DiskSync) -> Vec<Effect> {
         if !self.capabilities.graph {
             return Vec::new();
@@ -1394,6 +1423,11 @@ impl Session {
             .into_iter()
             .map(|note| Effect::Activity(Activity::Note(note)))
             .collect();
+        if self.cold_load_pending {
+            self.repository_snapshot = Some(snapshot);
+            effects.extend(self.start_cold_load());
+            return effects;
+        }
 
         let reflected = self.repository_snapshot.as_ref();
         // The rows on screen are behind this snapshot when the walk that built
@@ -1626,6 +1660,10 @@ impl Session {
         }
         if self.snapshot_job.as_ref().is_some_and(|(id, _)| *id == job) {
             self.snapshot_job = None;
+            // A cold load whose snapshot failed or was cancelled still loads.
+            if self.cold_load_pending {
+                effects.extend(self.start_cold_load());
+            }
         }
         if self.empty_status_job.is_some_and(|(id, _)| id == job) {
             self.empty_status_job = None;

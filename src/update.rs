@@ -4178,12 +4178,7 @@ impl Diffui {
         target.diff_scroll_offset = 0.0;
         target.session.pending_refresh = None;
 
-        // The actor answers these in order on its own thread, so the snapshot
-        // lands before the walk reads the repo — the ordering the cold load
-        // used to get by calling them in sequence.
-        let mut effects = target.session.snapshot(RefreshOrigin::Focus);
-        effects.extend(target.session.load_diff(RevisionSelection::WorkingCopy));
-        effects.extend(target.session.load_graph(true));
+        let effects = target.session.cold_load();
         self.run_effects(tab, effects)
     }
 
