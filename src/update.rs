@@ -281,7 +281,9 @@ impl Diffui {
             sidebar_min_width,
             settings_section: Default::default(),
             window_size,
+            restored_window_size: window_size,
             window_position,
+            window_mode: saved.mode,
             window_display,
             geometry_dirty_since: None,
             config,
@@ -1803,27 +1805,66 @@ impl Diffui {
     pub(crate) fn on_window_opened(&mut self, position: Option<Point>, size: Size) {
         crate::app_menu::install(self);
         self.window_size = size;
-        if position.is_some() {
-            self.window_position = position;
+        if self.window_mode == window_state::WindowMode::Windowed {
+            self.restored_window_size = size;
+            if position.is_some() {
+                self.window_position = position;
+            }
         }
         self.clamp_panes_to_window();
     }
 
-    pub(crate) fn on_window_resized(&mut self, size: Size) {
+    pub(crate) fn on_window_bounds_changed(
+        &mut self,
+        size: Size,
+        window_bounds: gpui_kit::WindowBounds,
+        display: Option<String>,
+    ) {
+        let mut dirty = false;
         if self.window_size != size {
             self.window_size = size;
             // Shrinking the window can push the split past the diff pane's
             // minimum, so re-clamp rather than persist a width the new size
             // can't show.
             self.clamp_panes_to_window();
-            self.mark_geometry_dirty();
+            dirty = true;
         }
-    }
-
-    pub(crate) fn on_window_moved(&mut self, position: Point, display: Option<String>) {
-        if self.window_position != Some(position) || self.window_display != display {
-            self.window_position = Some(position);
+        let (mode, restore) = match window_bounds {
+            gpui_kit::WindowBounds::Windowed(bounds) => {
+                (window_state::WindowMode::Windowed, bounds)
+            }
+            gpui_kit::WindowBounds::Maximized(bounds) => {
+                (window_state::WindowMode::Maximized, bounds)
+            }
+            gpui_kit::WindowBounds::Fullscreen(bounds) => {
+                (window_state::WindowMode::Fullscreen, bounds)
+            }
+        };
+        if self.window_mode != mode {
+            self.window_mode = mode;
+            dirty = true;
+        }
+        let restore_size: Size = restore.size.into();
+        let restore_pos: Point = restore.origin.into();
+        if restore_size.width.is_finite()
+            && restore_size.height.is_finite()
+            && restore_size.width >= 100.0
+            && restore_size.height >= 100.0
+        {
+            if self.restored_window_size != restore_size {
+                self.restored_window_size = restore_size;
+                dirty = true;
+            }
+            if self.window_position != Some(restore_pos) || self.window_display != display {
+                self.window_position = Some(restore_pos);
+                self.window_display = display;
+                dirty = true;
+            }
+        } else if self.window_display != display {
             self.window_display = display;
+            dirty = true;
+        }
+        if dirty {
             self.mark_geometry_dirty();
         }
     }
@@ -2102,7 +2143,6 @@ impl Diffui {
         };
         let m = self.menu_mut().expect("just checked");
         m.note_cursor_move(pos);
-        m.entered = true;
         if commit == Some(true)
             && let Some(path) = m.pending_row.take()
         {
@@ -2119,15 +2159,14 @@ impl Diffui {
         let Some(open) = self.menu_mut() else {
             return;
         };
-        // The opening press's own release picks nothing: the menu was
-        // drawn under a cursor that never pressed anything inside it, so
-        // running the row it happens to cover would fire an action the
-        // user only asked to *see*. A later press-release picks.
-        // Only a leaf picks; a release on a submenu/disabled/separator
-        // row leaves the (already hover-opened) menu as it is.
-        if !open.opening_release(button)
-            && let Some(menu::MenuEntry::Item { command, arg, .. }) = open.entry_at(&path)
-        {
+        // The opening press's own release picks nothing if the pointer stayed
+        // put: the menu may have landed under a cursor that only asked to see
+        // it. Once the pointer has dragged onto a row while holding the opening
+        // button (or on any later click), releasing over a leaf picks it.
+        // Only a leaf picks; a release on a submenu/disabled/separator row
+        // leaves the (already hover-opened) menu as it is.
+        let pick = !open.opening_release(button) || open.dragged;
+        if pick && let Some(menu::MenuEntry::Item { command, arg, .. }) = open.entry_at(&path) {
             let (command, arg) = (command.clone(), arg.clone());
             self.pop_mode(ModeKind::Menu);
             self.run_command(&command, arg, cx);
@@ -2435,6 +2474,24 @@ impl Diffui {
         // `row_rect`; every other platform opens the overlay at the
         // cursor. Either way the chosen command dispatches the same way.
         self.open_revision_context_menu(repository, selection_from_key(&key), row_rect, cursor, cx)
+    }
+
+    /// Left-press on the commit header's "more" button: drop the revision
+    /// context menu below the button.
+    pub(crate) fn open_revision_menu_below(
+        &mut self,
+        key: revision_list::RowSelectionKey,
+        anchor: Rectangle,
+        cx: &mut Cx,
+    ) {
+        self.active_mut().pop_mode(ModeKind::Draft);
+        let Some(repository) = self.active().repository.clone() else {
+            return;
+        };
+        if !matches!(repository.vcs, Vcs::Jj) {
+            return;
+        }
+        self.open_revision_context_menu_below(repository, selection_from_key(&key), anchor, cx)
     }
 
     /// Turn the selected revision's description strip into its inline editor.
@@ -4906,10 +4963,11 @@ impl Diffui {
                     .any(|tab| tab.key().as_deref() == Some(root))
         });
         WindowState {
-            width: Some(self.window_size.width),
-            height: Some(self.window_size.height),
+            width: Some(self.restored_window_size.width),
+            height: Some(self.restored_window_size.height),
             x: self.window_position.map(|p| p.x),
             y: self.window_position.map(|p| p.y),
+            mode: self.window_mode,
             display: self.window_display.clone(),
             sidebar_width: Some(self.sidebar_width),
             file_nav_width: Some(self.file_nav_width),

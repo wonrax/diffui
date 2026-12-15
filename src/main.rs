@@ -390,13 +390,15 @@ pub(crate) struct Diffui {
     pub(crate) sidebar_min_width: f32,
     /// The section the settings dialog shows.
     pub(crate) settings_section: crate::settings::Section,
-    /// Last window geometry seen from the compositor: inner (client) size and
-    /// outer top-left position. Updated on `Opened`/`Resized`/`Moved` and
+    /// Last window geometry seen from the compositor: inner (client) size for
+    /// layout, plus the windowed (restore) size, position, display, and mode
     /// written back — debounced — so the next launch restores it. Position is
     /// `None` until the window reports one (and stays `None` on Wayland, which
     /// doesn't report window positions).
     pub(crate) window_size: Size,
+    pub(crate) restored_window_size: Size,
     pub(crate) window_position: Option<Point>,
+    pub(crate) window_mode: window_state::WindowMode,
     /// The display `window_position` is relative to, where that's how the platform
     /// reports it.
     pub(crate) window_display: Option<String>,

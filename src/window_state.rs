@@ -24,6 +24,16 @@ use serde::{Deserialize, Serialize};
 /// an unusable sliver of a window.
 const MIN_RESTORE_DIMENSION: f32 = 100.0;
 
+/// Whether the window was normal, maximized, or fullscreen when persisted.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "lowercase")]
+pub enum WindowMode {
+    #[default]
+    Windowed,
+    Maximized,
+    Fullscreen,
+}
+
 /// Window geometry, sidebar split, and the open-repo session persisted between
 /// runs. Every field is optional / defaulted so a partial or older file still
 /// loads — a missing field just falls back to the in-app default. Geometry is
@@ -42,6 +52,11 @@ pub struct WindowState {
     pub x: Option<f32>,
     #[serde(default)]
     pub y: Option<f32>,
+    /// Windowed, maximized, or fullscreen. `width`/`height`/`x`/`y` hold the
+    /// windowed (restore) bounds so leaving maximized/fullscreen returns to
+    /// the last normal window geometry.
+    #[serde(default)]
+    pub mode: WindowMode,
     /// The display `x` and `y` are relative to, by UUID, on platforms that report
     /// a window's position per display. `None` means the primary one, or global
     /// coordinates where that's what the platform reports.
@@ -345,6 +360,7 @@ mod tests {
             height: Some(800.0),
             x: Some(100.0),
             y: Some(50.0),
+            mode: WindowMode::Fullscreen,
             display: Some("37D8832A-2D66-02CA-B9F7-8F30A301B230".to_owned()),
             sidebar_width: Some(280.0),
             file_nav_width: Some(220.0),
@@ -370,6 +386,7 @@ mod tests {
         let parsed: WindowState = toml::from_str(&raw).expect("deserialize");
         assert_eq!(parsed.size(), Some((1200.0, 800.0)));
         assert_eq!(parsed.position(), Some((100.0, 50.0)));
+        assert_eq!(parsed.mode, WindowMode::Fullscreen);
         assert_eq!(parsed.display, state.display);
         assert_eq!(parsed.sidebar_width, Some(280.0));
         assert_eq!(parsed.file_nav_width, Some(220.0));
@@ -399,6 +416,7 @@ mod tests {
         let empty: WindowState = toml::from_str("").expect("empty deserializes");
         assert_eq!(empty.size(), None);
         assert_eq!(empty.position(), None);
+        assert_eq!(empty.mode, WindowMode::Windowed);
         assert_eq!(empty.sidebar_width, None);
         assert_eq!(empty.file_nav_width, None);
         assert!(empty.history_panel_collapsed.is_empty());

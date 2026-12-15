@@ -206,8 +206,13 @@ pub(crate) fn open_window(cli: Cli, saved: WindowState, cx: &mut App) -> anyhow:
         ),
         None => Bounds::centered(None, size(px(window_size.0), px(window_size.1)), cx),
     };
+    let window_bounds = match saved.mode {
+        crate::window_state::WindowMode::Windowed => WindowBounds::Windowed(bounds),
+        crate::window_state::WindowMode::Maximized => WindowBounds::Maximized(bounds),
+        crate::window_state::WindowMode::Fullscreen => WindowBounds::Fullscreen(bounds),
+    };
     let options = WindowOptions {
-        window_bounds: Some(WindowBounds::Windowed(bounds)),
+        window_bounds: Some(window_bounds),
         display_id: display.map(|display| display.id()),
         titlebar: Some(chrome::titlebar_options()),
         // The strip draws the title bar and moves the window itself (see
@@ -425,10 +430,10 @@ impl Diffui {
         let subscriptions = vec![
             cx.observe_window_bounds(window, |this, window, cx| {
                 let bounds = window.bounds();
+                let window_bounds = window.window_bounds();
                 let display = window_display(window, cx);
                 this.act(cx, |this, _| {
-                    this.on_window_resized(bounds.size.into());
-                    this.on_window_moved(bounds.origin.into(), display);
+                    this.on_window_bounds_changed(bounds.size.into(), window_bounds, display);
                 });
             }),
             cx.observe_window_activation(window, |this, window, cx| {
@@ -452,8 +457,14 @@ impl Diffui {
             async {}
         })
         .detach();
-        window.on_window_should_close(cx, move |_, cx| {
-            let _ = this.update(cx, |this, _| this.on_window_close_requested());
+        window.on_window_should_close(cx, move |window, cx| {
+            let bounds = window.bounds();
+            let window_bounds = window.window_bounds();
+            let display = window_display(window, cx);
+            let _ = this.update(cx, |this, _| {
+                this.on_window_bounds_changed(bounds.size.into(), window_bounds, display);
+                this.on_window_close_requested();
+            });
             cx.quit();
             false
         });

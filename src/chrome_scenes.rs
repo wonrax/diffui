@@ -629,3 +629,84 @@ fn the_overlay_menu_swallows_only_the_opening_release() {
     );
     h.with_window(|window, cx| window.pointer_up(at(1000.0, 700.0), Left, cx));
 }
+
+/// Holding the opening button, dragging onto a row, and releasing picks that
+/// row — for both right-click context menus and left-press dropdowns.
+#[test]
+fn the_overlay_menu_picks_on_press_drag_release() {
+    use gpui_kit::MouseButton::{Left, Right};
+    use gpui_kit::test::TestEventExt as _;
+    let mut h = open_fixture();
+    let on_row = at(420.0, 318.0);
+
+    // Right-click menu: drag onto the row and release Right -> picks.
+    let wrapped = h.read(|ui| ui.diff_wrap);
+    one_row_menu(&mut h, Some(Right));
+    h.with_window(|window, cx| {
+        window.pointer_move(on_row, Some(Right), cx);
+        window.pointer_up(on_row, Right, cx);
+    });
+    assert!(h.read(|ui| ui.menu().is_none()), "drag-release closed menu");
+    assert_ne!(
+        h.read(|ui| ui.diff_wrap),
+        wrapped,
+        "right-drag-release ran command"
+    );
+
+    // Left-press dropdown anchored below a trigger: quick release on trigger
+    // keeps it open, even with a tiny jitter inside the trigger.
+    let trigger = crate::geometry::Rectangle::new(
+        Point::new(400.0, 260.0),
+        crate::geometry::Size::new(30.0, 24.0),
+    );
+    let tree = vec![MenuEntry::Item {
+        label: "Wrap".to_owned(),
+        detail: None,
+        emphasized: false,
+        command: "view.toggle-wrap".into(),
+        arg: CommandArg::None,
+        icon: None,
+    }];
+    h.act(|ui, _| {
+        ui.push_mode(Mode::Menu(OverlayMenu::new(
+            tree.clone(),
+            AnchorSpec::Below(trigger),
+            Some(Left),
+        )));
+    });
+    h.settle();
+    h.with_window(|window, cx| {
+        window.pointer_move(at(410.0, 270.0), Some(Left), cx);
+        window.pointer_move(at(411.0, 271.0), Some(Left), cx);
+        window.pointer_up(at(411.0, 271.0), Left, cx);
+    });
+    assert!(
+        h.read(|ui| ui.menu().is_some()),
+        "quick release on trigger keeps dropdown open"
+    );
+
+    // Left-press dropdown: drag down onto row and release Left -> picks.
+    let wrapped = h.read(|ui| ui.diff_wrap);
+    h.act(|ui, _| {
+        ui.push_mode(Mode::Menu(OverlayMenu::new(
+            tree,
+            AnchorSpec::Below(trigger),
+            Some(Left),
+        )));
+    });
+    h.settle();
+    let dropdown_row = at(420.0, 305.0);
+    h.with_window(|window, cx| {
+        window.pointer_move(dropdown_row, Some(Left), cx);
+        window.pointer_up(dropdown_row, Left, cx);
+    });
+    assert!(
+        h.read(|ui| ui.menu().is_none()),
+        "left-drag-release closed dropdown"
+    );
+    assert_ne!(
+        h.read(|ui| ui.diff_wrap),
+        wrapped,
+        "left-drag-release ran command"
+    );
+}

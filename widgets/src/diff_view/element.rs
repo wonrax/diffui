@@ -1732,39 +1732,17 @@ impl Element for DiffElement {
                 plan.flush(window, cx);
             });
         });
-        if !frame.insets.is_empty() {
-            let clip = gpui_kit::ContentMask {
-                bounds: frame.inset_clip,
-            };
-            window.with_content_mask(Some(clip), |window| {
-                for inset in &mut frame.insets {
-                    inset.paint(window, cx);
-                }
-            });
-        }
-        if let Some(add) = &mut frame.add {
-            let clip = gpui_kit::ContentMask {
-                bounds: frame.inset_clip,
-            };
-            window.with_content_mask(Some(clip), |window| {
-                add.paint(window, cx);
-                if let Some(label) = &mut frame.add_label {
-                    label.paint(window, cx);
-                }
-            });
-        }
-        if !frame.note_buttons.is_empty() {
-            window.with_content_mask(Some(gpui_kit::ContentMask { bounds }), |window| {
-                for button in &mut frame.note_buttons {
-                    button.paint(window, cx);
-                }
-            });
-        }
         window.set_cursor_style(frame.cursor, &frame.hitbox);
         if frame.animating {
             window.request_animation_frame();
         }
 
+        // Register the diff view's own mouse listeners *before* painting child
+        // overlays (insets, add button, note buttons): GPUI dispatches bubble
+        // events in reverse registration order, so interactive controls inside
+        // insets (like the description's "Show all" button and Markdown links)
+        // must paint after these listeners or `stop_propagation` here eats
+        // their clicks.
         let hitbox = frame.hitbox.clone();
         let entity = self.view.clone();
         window.on_mouse_event(move |event: &ScrollEvent, phase, window, cx| {
@@ -1849,5 +1827,34 @@ impl Element for DiffElement {
                 state.on_release()
             });
         });
+
+        if !frame.insets.is_empty() {
+            let clip = gpui_kit::ContentMask {
+                bounds: frame.inset_clip,
+            };
+            window.with_content_mask(Some(clip), |window| {
+                for inset in &mut frame.insets {
+                    inset.paint(window, cx);
+                }
+            });
+        }
+        if let Some(add) = &mut frame.add {
+            let clip = gpui_kit::ContentMask {
+                bounds: frame.inset_clip,
+            };
+            window.with_content_mask(Some(clip), |window| {
+                add.paint(window, cx);
+                if let Some(label) = &mut frame.add_label {
+                    label.paint(window, cx);
+                }
+            });
+        }
+        if !frame.note_buttons.is_empty() {
+            window.with_content_mask(Some(gpui_kit::ContentMask { bounds }), |window| {
+                for button in &mut frame.note_buttons {
+                    button.paint(window, cx);
+                }
+            });
+        }
     }
 }

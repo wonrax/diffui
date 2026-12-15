@@ -1042,6 +1042,42 @@ impl Diffui {
         self.push_mode(Mode::Menu(overlay));
     }
 
+    /// File context menu dropped below a trigger button (e.g. a diff file
+    /// header's "more" button, opened on a left press).
+    #[cfg(target_os = "macos")]
+    pub(crate) fn open_file_menu_below(
+        &mut self,
+        display_index: usize,
+        _anchor: Rectangle,
+        cx: &mut Cx,
+    ) {
+        let tree = self.file_context_menu_tree(display_index);
+        if tree.is_empty() {
+            return;
+        }
+        Self::popup_tree(&tree, None, cx);
+    }
+
+    #[cfg(not(target_os = "macos"))]
+    pub(crate) fn open_file_menu_below(
+        &mut self,
+        display_index: usize,
+        anchor: Rectangle,
+        _cx: &mut Cx,
+    ) {
+        let tree = self.file_context_menu_tree(display_index);
+        if tree.is_empty() {
+            return;
+        }
+        let overlay = menu::OverlayMenu::new(
+            tree,
+            menu::AnchorSpec::Below(anchor),
+            Some(gpui_kit::MouseButton::Left),
+        );
+        self.pop_mode(ModeKind::ActivityPopover);
+        self.push_mode(Mode::Menu(overlay));
+    }
+
     /// macOS: lower the shared tree to a native `NSMenu` and pop it, with a pulsing
     /// glow over `row_rect`.
     #[cfg(target_os = "macos")]
@@ -1077,6 +1113,38 @@ impl Diffui {
             Some(gpui_kit::MouseButton::Right),
         );
         overlay.glow = Some(row_rect);
+        self.pop_mode(ModeKind::ActivityPopover);
+        self.push_mode(Mode::Menu(overlay));
+    }
+
+    /// Revision context menu dropped below a trigger button (the commit
+    /// header's "more" button, opened on a left press).
+    #[cfg(target_os = "macos")]
+    pub(crate) fn open_revision_context_menu_below(
+        &mut self,
+        _repository: Repository,
+        selection: RevisionSelection,
+        _anchor: Rectangle,
+        cx: &mut Cx,
+    ) {
+        let tree = self.revision_menu_tree(&selection);
+        Self::popup_tree(&tree, None, cx);
+    }
+
+    #[cfg(not(target_os = "macos"))]
+    pub(crate) fn open_revision_context_menu_below(
+        &mut self,
+        _repository: Repository,
+        selection: RevisionSelection,
+        anchor: Rectangle,
+        _cx: &mut Cx,
+    ) {
+        let tree = self.revision_menu_tree(&selection);
+        let overlay = menu::OverlayMenu::new(
+            tree,
+            menu::AnchorSpec::Below(anchor),
+            Some(gpui_kit::MouseButton::Left),
+        );
         self.pop_mode(ModeKind::ActivityPopover);
         self.push_mode(Mode::Menu(overlay));
     }

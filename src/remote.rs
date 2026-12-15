@@ -507,19 +507,21 @@ fn transport_host(
 
 /// Resolve `name`, giving the transports a moment to say which hosts they
 /// find: a tab restored at launch asks before a transport that is still
-/// loading has listed its distributions.
+/// loading has listed its distributions, including when `[hosts.<name>]`
+/// already exists to set `server` without naming a transport.
 async fn settled(directory: &Mutex<Directory>, name: &str) -> Result<Resolved, String> {
     const PATIENCE: std::time::Duration = std::time::Duration::from_secs(15);
     let deadline = tokio::time::Instant::now() + PATIENCE;
     loop {
         {
             let directory = lock(directory);
+            let resolved = directory.resolve(name);
             let all_heard = directory
                 .transports
                 .keys()
                 .all(|id| directory.found.contains_key(id));
-            if directory.knows(name) || all_heard || tokio::time::Instant::now() >= deadline {
-                return directory.resolve(name);
+            if resolved.is_ok() || all_heard || tokio::time::Instant::now() >= deadline {
+                return resolved;
             }
         }
         tokio::time::sleep(std::time::Duration::from_millis(100)).await;
@@ -1138,5 +1140,88 @@ mod tests {
             .is_some()
         );
         assert_eq!(missing_server("box", &server, &exit(Some(1), "boom")), None);
+    }
+
+    #[test]
+    fn settled_waits_for_transports_even_when_a_host_table_has_no_transport_yet() {
+        let rt = tokio::runtime::Builder::new_current_thread()
+            .enable_time()
+            .build()
+            .unwrap();
+        rt.block_on(async {
+            // A configured `[hosts.NixOS]` table that only overrides `server`
+            // (no `transport` key) relies on a transport plugin discovering
+            // `NixOS` asynchronously at startup.
+            let directory = Arc::new(Mutex::new(Directory {
+                hosts: read_hosts(&tables("[hosts.NixOS]\nserver = \"diffui-serve\"\n")).0,
+                found: BTreeMap::new(),
+                transports: BTreeMap::new(),
+            }));
+            // No transports pending -> all_heard is true, returns immediately.
+            let err = settled(&directory, "NixOS").await.err().unwrap();
+            assert!(err.contains("needs a transport"), "{err}");
+
+            // With a transport that hasn't answered `hosts()` yet, `settled`
+            // must wait rather than failing on `directory.knows("NixOS")`.
+            let dir = std::env::temp_dir().join("diffui-test-settled-transport");
+            let _ = std::fs::create_dir_all(&dir);
+            let manifest = Manifest::bundled(
+                &dir,
+                BTreeMap::from([
+                    (
+                        "plugin.toml".to_owned(),
+                        "id = \"wsl\"\nname = \"WSL\"\nversion = \"0.1.0\"\napi = 0\nmain = \"main.js\"\n[provides.transport]\n".to_owned(),
+                    ),
+                    ("main.js".to_owned(), String::new()),
+                ]),
+            )
+            .unwrap();
+            struct NoopHost;
+            impl diffui_plugins::Host for NoopHost {
+                fn call(
+                    &self,
+                    _: &str,
+                    _: diffui_plugins::protocol::HostCall,
+                    _: diffui_plugins::Reply,
+                ) {
+                }
+                fn event(&self, _: &str, _: diffui_plugins::PluginEvent) {}
+            }
+            let plugin = Arc::new(Plugin::spawn(
+                manifest.clone(),
+                diffui_plugins::Options {
+                    config: Default::default(),
+                    data_dir: dir,
+                    limits: Default::default(),
+                    secrets: None,
+                },
+                Arc::new(NoopHost),
+            ));
+            lock(&directory).transports.insert(
+                "wsl".to_owned(),
+                Transport {
+                    name: "WSL".to_owned(),
+                    plugin,
+                    manifest: Arc::new(manifest),
+                    settings: serde_json::Map::new(),
+                },
+            );
+
+            let feeder = directory.clone();
+            tokio::spawn(async move {
+                tokio::time::sleep(std::time::Duration::from_millis(150)).await;
+                lock(&feeder).found.insert(
+                    "wsl".to_owned(),
+                    vec![FoundHost {
+                        name: "NixOS".to_owned(),
+                        options: serde_json::Map::new(),
+                    }],
+                );
+            });
+
+            let resolved = settled(&directory, "NixOS").await.expect("should resolve once wsl answers");
+            assert_eq!(resolved.name, "NixOS");
+            assert_eq!(resolved.server, vec!["diffui-serve"]);
+        });
     }
 }

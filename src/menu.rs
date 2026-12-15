@@ -10,14 +10,13 @@
 //! card per level at absolute window coordinates so flyouts sit beside their
 //! parent row.
 //!
-//! Interaction is click-to-open, click-to-pick: the press that opens the menu
-//! keeps it open, and a *later* press-release on a row picks it.
-//! A mouse-up listener fires on any mouse-up over a row regardless of where the
-//! press began, so the opening press's own release is swallowed
-//! ([`OverlayMenu::opening_release`]) — without that, a right-click near the
-//! window's bottom edge would open the menu and run the row it landed on in the
-//! same gesture. Drag-over-and-release from the opening press therefore does not
-//! pick; every release after it does.
+//! Interaction supports both click-to-open + click-to-pick and press-hold-drag-
+//! release: the opening press's own release is swallowed when the pointer
+//! hasn't moved ([`OverlayMenu::opening_release`]) — without that, a
+//! right-click near the window's bottom edge would open the menu and run the
+//! row it landed on in the same gesture. Dragging the pointer onto a row while
+//! holding the opening button marks [`OverlayMenu::dragged`], so releasing over
+//! a leaf picks it.
 
 use std::cell::Cell;
 use std::rc::Rc;
@@ -66,6 +65,10 @@ const MENU_ANCHOR_GAP: f32 = 4.0;
 const MENU_FLYOUT_OVERLAP: f32 = 4.0;
 /// Radians/second for the right-click glow pulse (~1.2 s period).
 const GLOW_PULSE_SPEED: f32 = 5.0;
+/// Minimum pointer travel (logical px) while the opening button is held before
+/// releasing over a row selects it — keeps a small hand twitch on a quick click
+/// from firing a row that landed under the cursor.
+const DRAG_PICK_SLOP: f32 = 4.0;
 
 // ── Model ────────────────────────────────────────────────────────────────────
 
@@ -135,7 +138,13 @@ pub(crate) struct OverlayMenu {
     /// been seen — see [`Self::opening_release`]. `None` once it has, or when
     /// the menu was opened by something other than a mouse press.
     pub opened_by: Option<gpui_kit::MouseButton>,
-    /// Whether the cursor has entered the menu at least once — lets a
+    /// Where the opening press landed, for distinguishing a quick click in
+    /// place from a press-hold-drag-release.
+    pub press_origin: Option<Point>,
+    /// Whether the pointer moved far enough during the opening press to count
+    /// as an intentional drag onto a menu item.
+    pub dragged: bool,
+    /// Whether the cursor has entered a menu row at least once — lets a
     /// drag-out-and-release dismiss while a click-in-place stays open.
     pub entered: bool,
     /// Latest cursor position (window coords), tracked while the menu is open —
@@ -191,6 +200,11 @@ impl OverlayMenu {
             open_path: Vec::new(),
             highlight: None,
             opened_by,
+            press_origin: match anchor {
+                AnchorSpec::At(p) => Some(p),
+                AnchorSpec::Below(_) => None,
+            },
+            dragged: false,
             entered: false,
             cursor: None,
             flyout_origin: None,
@@ -231,6 +245,14 @@ impl OverlayMenu {
     /// frame-ish interval) instead of being averaged across the whole pause
     /// into a false crawl.
     pub(crate) fn note_cursor_move(&mut self, pos: Point) {
+        if self.opened_by.is_some() && !self.dragged {
+            let origin = *self.press_origin.get_or_insert(pos);
+            let left_trigger =
+                matches!(self.anchor, AnchorSpec::Below(rect) if !rect.contains(pos));
+            if pos.distance(origin) >= DRAG_PICK_SLOP || left_trigger {
+                self.dragged = true;
+            }
+        }
         let now = Instant::now();
         if let (Some(prev), Some(prev_at)) = (self.cursor, self.last_move_at) {
             let dt = now
@@ -1100,5 +1122,34 @@ mod tests {
     fn a_menu_with_no_opening_press_picks_on_the_first_release() {
         let mut menu = OverlayMenu::new(Vec::new(), AnchorSpec::At(Point::ORIGIN), None);
         assert!(!menu.opening_release(gpui_kit::MouseButton::Left));
+    }
+
+    #[test]
+    fn dragging_past_slop_arms_pick_on_opening_release() {
+        let mut menu = OverlayMenu::new(
+            Vec::new(),
+            AnchorSpec::At(Point::new(100.0, 100.0)),
+            Some(gpui_kit::MouseButton::Right),
+        );
+        // Tiny twitch doesn't arm drag-pick.
+        menu.note_cursor_move(Point::new(101.0, 101.0));
+        assert!(!menu.dragged);
+        // Moving past slop does.
+        menu.note_cursor_move(Point::new(100.0, 120.0));
+        assert!(menu.dragged);
+
+        // A trigger-anchored dropdown stays un-dragged while inside the trigger
+        // within slop, and arms as soon as the pointer leaves the trigger.
+        let trigger = Rectangle::new(Point::new(50.0, 50.0), Size::new(24.0, 24.0));
+        let mut drop = OverlayMenu::new(
+            Vec::new(),
+            AnchorSpec::Below(trigger),
+            Some(gpui_kit::MouseButton::Left),
+        );
+        drop.note_cursor_move(Point::new(60.0, 60.0));
+        drop.note_cursor_move(Point::new(61.0, 61.0));
+        assert!(!drop.dragged);
+        drop.note_cursor_move(Point::new(61.0, 80.0));
+        assert!(drop.dragged);
     }
 }

@@ -546,7 +546,9 @@ pub(crate) mod tests {
             sidebar_min_width: 0.0,
             settings_section: Default::default(),
             window_size: Size::new(1280.0, 800.0),
+            restored_window_size: Size::new(1280.0, 800.0),
             window_position: None,
+            window_mode: crate::window_state::WindowMode::Windowed,
             window_display: None,
             geometry_dirty_since: None,
             config: AppConfig {

@@ -811,8 +811,7 @@ impl Diffui {
             |row| matches!(row, FileTreeRow::File { file_index, .. } if *file_index == index),
         );
         if let Some(display) = display {
-            let cursor = Point::new(anchor.x, anchor.y + anchor.height);
-            self.open_file_context_menu(display, anchor, cursor, cx);
+            self.open_file_menu_below(display, anchor, cx);
         }
     }
 }

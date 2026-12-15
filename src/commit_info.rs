@@ -1311,18 +1311,17 @@ fn more_button(ui: &Diffui, look: Look, cx: &mut Cx) -> Option<AnyElement> {
         }
     };
     let (anchor, tracker) = crate::menu::anchor_tracker();
-    let open = Diffui::listen(cx, move |this, _: &gpui_kit::ClickEvent, _, cx| {
-        let rect = anchor.get();
-        let cursor = crate::geometry::Point::new(rect.x, rect.y + rect.height);
-        this.open_revision_menu(key.clone(), rect, cursor, cx);
+    let open = Diffui::listen(cx, move |this, _: &gpui_kit::MouseDownEvent, _, cx| {
+        this.open_revision_menu_below(key.clone(), anchor.get(), cx);
+        cx.stop_propagation();
     });
     Some(
         div()
             .relative()
+            .on_mouse_down(gpui_kit::MouseButton::Left, open)
             .child(tracker)
             .child(
                 look.icon_button("commit-more", icons::ELLIPSIS, theme.muted_text)
-                    .on_click(open)
                     .tip("More revision actions"),
             )
             .into_any_element(),
