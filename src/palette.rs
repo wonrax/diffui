@@ -1,9 +1,11 @@
 //! Unified command palette / fuzzy navigator. Single overlay reached by
 //! ⌘K / Ctrl+K. Mode prefixes:
 //!
-//!   *(empty)* — mixed search across revisions, files, and commands
+//!   *(empty)* — mixed search across tabs, bookmarks, files, and commands
 //!   `>`       — commands only
 //!   `@`       — files in the current revision only
+//!   `%`       — open tabs only
+//!   `:`       — revisions (all commits on Enter)
 //!
 //! `Tab` on a highlighted result pushes a contextual "actions" column to the
 //! right; the previous column slides left so the newly focused one stays
@@ -200,6 +202,7 @@ pub struct ScopeCounts {
     pub commands: usize,
     pub files: usize,
     pub bookmarks: usize,
+    pub tabs: usize,
     pub revisions: Option<usize>,
 }
 
@@ -252,6 +255,8 @@ pub enum ResultRef {
     Bookmark(String),
     /// A file, identified by its path within the current revision's diff.
     File(String),
+    /// An open repository / PR / diff tab.
+    Tab(crate::TabId),
     Command(CommandId),
     /// One answer of a `choose` prompt.
     Choice(String),
@@ -439,6 +444,7 @@ enum Mode {
     Mixed,
     Commands,
     Files,
+    Tabs,
     /// Commit search (`:` prefix). Scanning all commits is `O(#commits)` and
     /// too slow to run per keystroke on a 1M-commit repo, so this mode defers
     /// the scan to ⏎ (see `recompute_matches` / `Diffui::palette_submit`).
@@ -450,6 +456,8 @@ fn parse_query(raw: &str) -> (Mode, &str) {
         (Mode::Commands, rest.trim_start())
     } else if let Some(rest) = raw.strip_prefix('@') {
         (Mode::Files, rest.trim_start())
+    } else if let Some(rest) = raw.strip_prefix('%') {
+        (Mode::Tabs, rest.trim_start())
     } else if let Some(rest) = raw.strip_prefix(':') {
         (Mode::Revisions, rest.trim_start())
     } else {
@@ -469,9 +477,14 @@ pub fn revision_mode_needle(query: &str) -> Option<&str> {
 }
 
 impl PaletteState {
+    #[cfg(test)]
     pub fn open(ui: &Diffui) -> Self {
+        Self::open_with(ui, String::new())
+    }
+
+    pub fn open_with(ui: &Diffui, query: String) -> Self {
         let mut column = PaletteColumn {
-            query: String::new(),
+            query,
             source: ColumnSource::Root,
             matches: Vec::new(),
             selected: 0,
@@ -637,6 +650,7 @@ pub fn recompute_matches(column: &mut PaletteColumn, ui: &Diffui, search_revisio
             push_command_candidates(&mut candidates, ui, PaletteScope::Root, &CommandArg::None);
             push_bookmark_candidates(&mut candidates, ui);
             push_file_candidates(&mut candidates, ui);
+            push_tab_candidates(&mut candidates, ui);
             if search_commits {
                 candidates.push(Candidate {
                     item: ResultRef::WorkingCopy,
@@ -675,15 +689,17 @@ pub fn recompute_matches(column: &mut PaletteColumn, ui: &Diffui, search_revisio
             ResultRef::Command(_) => counts.commands += 1,
             ResultRef::Bookmark(_) => counts.bookmarks += 1,
             ResultRef::File(_) => counts.files += 1,
+            ResultRef::Tab(_) => counts.tabs += 1,
             ResultRef::WorkingCopy | ResultRef::Commit { .. } | ResultRef::Choice(_) => {}
         }
-        if root && !mode.lists(&candidate.item) {
+        if root && !mode.lists(&candidate.item, ui.tabs.len()) {
             continue;
         }
 
         let bonus = match &candidate.item {
             ResultRef::Commit { change, .. } => ui.recents.revision_bonus(change.as_str()),
             ResultRef::Command(id) => ui.recents.command_bonus(id),
+            ResultRef::Tab(id) => tab_recency_bonus(ui, *id),
             ResultRef::WorkingCopy
             | ResultRef::Bookmark(_)
             | ResultRef::File(_)
@@ -696,6 +712,7 @@ pub fn recompute_matches(column: &mut PaletteColumn, ui: &Diffui, search_revisio
         // they want the bookmark row, not a commit message that happens
         // to mention the same word.
         let category_tiebreak = match &candidate.item {
+            ResultRef::Tab(_) => 5,
             ResultRef::Bookmark(_) => 4,
             ResultRef::WorkingCopy | ResultRef::Commit { .. } => 3,
             ResultRef::File(_) => 2,
@@ -829,11 +846,16 @@ pub fn merge_found(column: &mut PaletteColumn, ui: &Diffui, hits: Vec<CommitHit>
 
 impl Mode {
     /// Whether a root result belongs in this scope's list.
-    fn lists(self, item: &ResultRef) -> bool {
+    fn lists(self, item: &ResultRef, tab_count: usize) -> bool {
         match self {
-            Mode::Mixed => !matches!(item, ResultRef::WorkingCopy | ResultRef::Commit { .. }),
+            Mode::Mixed => match item {
+                ResultRef::WorkingCopy | ResultRef::Commit { .. } => false,
+                ResultRef::Tab(_) => tab_count > 1,
+                _ => true,
+            },
             Mode::Commands => matches!(item, ResultRef::Command(_)),
             Mode::Files => matches!(item, ResultRef::File(_)),
+            Mode::Tabs => matches!(item, ResultRef::Tab(_)),
             Mode::Revisions => matches!(item, ResultRef::WorkingCopy | ResultRef::Commit { .. }),
         }
     }
@@ -844,7 +866,11 @@ impl Mode {
 fn label_leads_haystack(item: &ResultRef) -> bool {
     matches!(
         item,
-        ResultRef::Command(_) | ResultRef::Bookmark(_) | ResultRef::File(_) | ResultRef::Choice(_)
+        ResultRef::Command(_)
+            | ResultRef::Bookmark(_)
+            | ResultRef::File(_)
+            | ResultRef::Tab(_)
+            | ResultRef::Choice(_)
     )
 }
 
@@ -854,6 +880,7 @@ pub(crate) fn group_of<'a>(registry: &'a commands::Registry, item: &ResultRef) -
         ResultRef::WorkingCopy | ResultRef::Commit { .. } => "Revisions",
         ResultRef::Bookmark(_) => "Bookmarks",
         ResultRef::File(_) => "Files",
+        ResultRef::Tab(_) => "Tabs",
         ResultRef::Command(id) => registry
             .get(id)
             .map_or("Commands", |command| &*command.group),
@@ -972,6 +999,34 @@ fn push_file_candidates(out: &mut Vec<Candidate>, ui: &Diffui) {
     }
 }
 
+fn push_tab_candidates(out: &mut Vec<Candidate>, ui: &Diffui) {
+    for tab in &ui.tabs {
+        let location = crate::tab_bar::tab_location(tab);
+        out.push(Candidate {
+            item: ResultRef::Tab(tab.id),
+            haystack: format!("{} {location}", tab.name),
+            disabled: None,
+        });
+    }
+}
+
+/// MRU bonus for an open tab: the previously active tab ranks highest so
+/// opening Tabs (`Ctrl+Shift+A`) and pressing Enter switches back immediately,
+/// while the currently active tab sits at the bottom.
+fn tab_recency_bonus(ui: &Diffui, id: crate::TabId) -> u32 {
+    if ui.active_tab_id() == Some(id) {
+        return 0;
+    }
+    let rank = ui.tab_mru_rank(id);
+    // `rank == 0` is the active tab (handled above); `rank == 1` is the
+    // previous tab. Tabs never activated yet get a small non-zero base above
+    // the active tab so they still sort ahead of it.
+    match rank {
+        usize::MAX => 10,
+        r => RECENCY_PEAK_BONUS.saturating_sub((r.saturating_sub(1) as u32).saturating_mul(15)).max(15),
+    }
+}
+
 /// The registry's commands for `scope`, each with its `enabled` verdict
 /// against the argument it would run with. The ones that can't run stay
 /// listed, greyed with the reason, so a missing row never has to be guessed
@@ -1000,6 +1055,7 @@ fn push_action_candidates(out: &mut Vec<Candidate>, ui: &Diffui, target: &Result
             PaletteScope::Revision
         }
         ResultRef::File(_) => PaletteScope::File,
+        ResultRef::Tab(_) => PaletteScope::Tab,
         ResultRef::Command(_) | ResultRef::Choice(_) => return,
     };
     push_command_candidates(out, ui, scope, &CommandArg::Result(target.clone()));
@@ -1024,6 +1080,12 @@ fn target_label(target: &ResultRef, ui: &Diffui) -> String {
         ),
         ResultRef::Bookmark(name) => name.clone(),
         ResultRef::File(path) => path.clone(),
+        ResultRef::Tab(id) => ui
+            .tabs
+            .iter()
+            .find(|tab| tab.id == *id)
+            .map(|tab| tab.name.clone())
+            .unwrap_or_default(),
         ResultRef::Command(id) => command_label(ui, id),
         ResultRef::Choice(choice) => choice.clone(),
     }
@@ -1259,10 +1321,11 @@ fn scope_tabs(look: Look, column: &PaletteColumn, cx: &mut Cx) -> AnyElement {
             "All",
             "",
             Mode::Mixed,
-            Some(counts.commands + counts.bookmarks + counts.files),
+            Some(counts.commands + counts.bookmarks + counts.files + counts.tabs),
         ),
         ("Commands", ">", Mode::Commands, Some(counts.commands)),
         ("Files", "@", Mode::Files, Some(counts.files)),
+        ("Tabs", "%", Mode::Tabs, Some(counts.tabs)),
         ("Revisions", ":", Mode::Revisions, counts.revisions),
     ];
     let mut well = ui::segmented(theme);
@@ -1457,7 +1520,7 @@ fn build_input(
 ) -> AnyElement {
     let Look { theme, .. } = look;
     let placeholder = match &column.source {
-        ColumnSource::Root => "Run a command, or find a file, bookmark or revision".to_owned(),
+        ColumnSource::Root => "Run a command, or find a tab, file, bookmark or revision".to_owned(),
         ColumnSource::Actions(_) => "Filter actions\u{2026}".to_owned(),
         ColumnSource::Choose { title, .. } => format!("{title}\u{2026}"),
     };
@@ -1882,6 +1945,45 @@ fn result_row_body(
                 None,
                 Vec::new(),
             ),
+            ResultRef::Tab(id) => {
+                let found = ui.tabs.iter().enumerate().find(|(_, tab)| tab.id == *id);
+                let (glyph, name, location, keys) = match found {
+                    Some((index, tab)) => {
+                        let glyph = match &tab.source {
+                            crate::TabSource::Repo { .. } => icons::FOLDER_OPEN,
+                            crate::TabSource::ForgePr(_) => icons::PULL_REQUEST,
+                            crate::TabSource::Diff(_) => icons::FILE_DIFF,
+                        };
+                        let place = crate::tab_bar::tab_location(tab);
+                        let place_line = place.lines().next().unwrap_or("");
+                        let active = index == ui.active;
+                        let dirty = crate::tab_bar::tab_is_dirty(tab);
+                        let detail = match (active, dirty) {
+                            (true, true) => format!("Current · Modified · {place_line}"),
+                            (true, false) => format!("Current · {place_line}"),
+                            (false, true) => format!("Modified · {place_line}"),
+                            (false, false) => place_line.to_owned(),
+                        };
+                        let keys = if index < 9 {
+                            let cmd = format!("tab.select-{}", index + 1);
+                            ui.keymap
+                                .chord_for(commands::Context::Base, &cmd)
+                                .map(|chord| crate::overlay_kit::chord_keys(&chord.display()))
+                                .unwrap_or_default()
+                        } else {
+                            Vec::new()
+                        };
+                        (glyph, tab.name.clone(), detail, keys)
+                    }
+                    None => (icons::FOLDER_OPEN, String::new(), String::new(), Vec::new()),
+                };
+                (
+                    glyph_icon(glyph, ink, window, cx),
+                    highlighted(&name, indices, primary, look),
+                    hint(location),
+                    keys,
+                )
+            }
             // A command that can't run: greyed, with the reason as its hint.
             ResultRef::Command(id) if let Some(reason) = &row.disabled => (
                 glyph_icon(command_icon(ui, id), muted, window, cx),
@@ -2141,6 +2243,52 @@ mod tests {
                 .collect();
             assert_eq!(changes.len(), 2, "{changes:?}");
             assert!(!changes.contains(&"llllllll"));
+        });
+    }
+
+    #[test]
+    fn tabs_scope_orders_by_mru_and_filters_by_name_or_path() {
+        crate::tabs::tests::with_cx(|cx| {
+            let mut ui = crate::tabs::tests::app();
+            let a = crate::tabs::tests::push_tab(&mut ui, "/work/org/service-controller");
+            let b = crate::tabs::tests::push_tab(&mut ui, "/work/org/service-worker");
+            let c = crate::tabs::tests::push_tab(&mut ui, "/work/other/diffui");
+            ui.tabs[0].name = "service-controller".to_owned();
+            ui.tabs[1].name = "service-worker".to_owned();
+            ui.tabs[2].name = "diffui".to_owned();
+
+            // Activate a -> b -> c so MRU is [c (active), b (previous), a].
+            ui.activate_tab(b, cx);
+            ui.activate_tab(c, cx);
+            assert_eq!(ui.active_tab_id(), Some(c));
+
+            // `%` with empty needle puts the previous tab (b) first, active tab (c) last.
+            let state = PaletteState::open_with(&ui, "%".to_owned());
+            let ids: Vec<crate::TabId> = state
+                .top()
+                .unwrap()
+                .matches
+                .iter()
+                .filter_map(|entry| match entry.item {
+                    ResultRef::Tab(id) => Some(id),
+                    _ => None,
+                })
+                .collect();
+            assert_eq!(ids, vec![b, a, c]);
+
+            // Fuzzy query matches repo name suffix cleanly.
+            let mut column = state.stack.into_iter().next().unwrap();
+            column.query = "%ctrl".to_owned();
+            recompute_matches(&mut column, &ui, false);
+            assert_eq!(column.matches.first().map(|m| &m.item), Some(&ResultRef::Tab(a)));
+
+            // `SelectNextTab`, `SelectPreviousTab`, and `SelectLastTab` work as expected.
+            ui.perform(Action::SelectNextTab, cx);
+            assert_eq!(ui.active_tab_id(), Some(a));
+            ui.perform(Action::SelectPreviousTab, cx);
+            assert_eq!(ui.active_tab_id(), Some(c));
+            ui.perform(Action::SelectLastTab, cx);
+            assert_eq!(ui.active_tab_id(), Some(a));
         });
     }
 

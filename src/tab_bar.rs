@@ -60,8 +60,10 @@ const OMNI_MIN_WIDTH: f32 = 160.0;
 /// Label padding inside a tab's fill / hover wash.
 const LABEL_PAD_X: f32 = 8.0;
 
-/// Narrowest a squeezed tab gets: its badge, a few characters and its `×`.
-const TAB_MIN_WIDTH: f32 = 96.0;
+/// Narrowest a squeezed tab gets before horizontal scrolling kicks in.
+const TAB_MIN_WIDTH: f32 = 132.0;
+/// Standard uniform width a tab expands to when the strip has room.
+const TAB_MAX_WIDTH: f32 = 200.0;
 
 /// The close button's square, which also holds the dirty dot.
 const CLOSE_SIDE: f32 = ui::CLOSE_SIDE;
@@ -156,10 +158,9 @@ fn drop_index(widths: &[f32], index: usize, slot: f32, x: f32) -> usize {
     index
 }
 
-/// The tab's hover label: where it points, and what the ring means when it
-/// shows.
-fn tab_tooltip(tab: &crate::Tab) -> String {
-    let place = match &tab.source {
+/// Where a tab points, for tooltips, the tab-list menu, and the palette.
+pub(crate) fn tab_location(tab: &crate::Tab) -> String {
+    match &tab.source {
         // A path on another machine, as it is written to open it.
         crate::TabSource::Repo {
             root,
@@ -176,7 +177,13 @@ fn tab_tooltip(tab: &crate::Tab) -> String {
             crate::contract_user_path(&left.to_string_lossy()),
             crate::contract_user_path(&right.to_string_lossy())
         ),
-    };
+    }
+}
+
+/// The tab's hover label: where it points, and what the ring means when it
+/// shows.
+fn tab_tooltip(tab: &crate::Tab) -> String {
+    let place = tab_location(tab);
     if tab_is_dirty(tab) {
         format!("{place}\nWorking copy (@) has changes")
     } else {
@@ -187,7 +194,7 @@ fn tab_tooltip(tab: &crate::Tab) -> String {
 /// True when the repo behind `tab` has a non-empty working copy. Best-effort:
 /// the working copy's emptiness may still be unresolved (it resolves lazily),
 /// in which case we draw no dot rather than guess.
-fn tab_is_dirty(tab: &crate::Tab) -> bool {
+pub(crate) fn tab_is_dirty(tab: &crate::Tab) -> bool {
     tab.state
         .session
         .commits
@@ -218,6 +225,14 @@ pub(crate) struct StripState {
     /// A press on the strip's empty area, until it moves (the window drag) or
     /// lifts.
     window_drag_armed: bool,
+    /// Horizontal scroll offset (px, >= 0) when tabs overflow the strip viewport.
+    scroll_x: f32,
+    /// Width of the strip's visible viewport (px), updated every layout.
+    viewport_w: f32,
+    /// Total width of all tab slots + gaps (px), updated every layout.
+    content_w: f32,
+    /// The active tab last scrolled into view on the horizontal strip.
+    last_revealed: Option<TabId>,
 }
 
 /// Shared with the listeners a frame leaves behind, and with the key path for Esc.
@@ -489,6 +504,21 @@ impl Diffui {
     }
 }
 
+/// Deterministically compute a single uniform width for every tab from the
+/// tab count and available strip width. Never reads previous-frame bounds,
+/// active state, dirty state, or hover state, so all tabs stay consistent in
+/// width and selecting or hovering never resizes a tab.
+fn compute_uniform_tab_width(count: usize, available: f32) -> f32 {
+    if count == 0 {
+        return TAB_MAX_WIDTH;
+    }
+    let gaps = TAB_GAP * count.saturating_sub(1) as f32;
+    let budget = (available - gaps).max(0.0);
+    (budget / count as f32)
+        .floor()
+        .clamp(TAB_MIN_WIDTH, TAB_MAX_WIDTH)
+}
+
 /// Build the title-bar tab strip. Empty when no repos are open (the welcome
 /// screen owns the window in that case).
 pub(crate) fn build_tab_bar(
@@ -520,7 +550,84 @@ pub(crate) fn build_tab_bar(
         (dragged.is_some(), dragged.or(state.settling))
     };
 
+    let inset = chrome::leading_inset();
+    let show_tab_list = ui.tabs.len() > 1;
+    let viewport_w = f32::from(window.viewport_size().width);
+
+    let disambiguators: Vec<Option<(&str, bool)>> = ui
+        .tabs
+        .iter()
+        .map(|tab| tab_disambiguator(&ui.tabs, tab))
+        .collect();
+    let count = ui.tabs.len();
+    let gaps = TAB_GAP * count.saturating_sub(1) as f32;
+    let max_total = count as f32 * TAB_MAX_WIDTH + gaps;
+
+    let leading_w = 8.0
+        + if inset > 0.0 {
+            inset + theme::space::MD
+        } else {
+            0.0
+        }
+        + if chrome::app_menu_button() {
+            TAB_HEIGHT + theme::space::MD
+        } else {
+            0.0
+        };
+    let trailing_controls_w = TAB_GAP
+        + TAB_HEIGHT
+        + if show_tab_list {
+            TAB_GAP + TAB_HEIGHT
+        } else {
+            0.0
+        }
+        // Two row gaps flank the flexible spacer between the tab cluster and
+        // the right-hand search field.
+        + 2.0 * theme::space::MD
+        + 8.0
+        + chrome::trailing_inset();
+    let compact_palette =
+        viewport_w > 0.0 && leading_w + max_total + trailing_controls_w + OMNI_MIN_WIDTH > viewport_w;
+    let palette_w = if compact_palette {
+        // Icon + gap + `Ctrl+K` keycap + horizontal padding.
+        104.0
+    } else {
+        OMNI_MIN_WIDTH
+    };
+    let avail_tabs_w = if viewport_w > 0.0 {
+        (viewport_w - leading_w - trailing_controls_w - palette_w).max(0.0)
+    } else {
+        max_total
+    };
+
+    let tab_w = compute_uniform_tab_width(count, avail_tabs_w);
+    let content_w = count as f32 * tab_w + gaps;
+    let visible_w = content_w.min(avail_tabs_w);
+    let max_scroll = (content_w - visible_w).max(0.0);
+
+    // Clamp scroll offset and auto-reveal the active tab when it changes.
+    let scroll_x = {
+        let mut state = strip.borrow_mut();
+        state.viewport_w = visible_w;
+        state.content_w = content_w;
+        state.scroll_x = state.scroll_x.clamp(0.0, max_scroll);
+        let active_id = ui.active_tab_id();
+        if active_id.is_some() && state.last_revealed != active_id {
+            let tab_left = ui.active as f32 * (tab_w + TAB_GAP);
+            let tab_right = tab_left + tab_w;
+            if tab_left < state.scroll_x {
+                state.scroll_x = tab_left.clamp(0.0, max_scroll);
+            } else if tab_right > state.scroll_x + visible_w {
+                state.scroll_x = (tab_right - visible_w).clamp(0.0, max_scroll);
+            }
+            state.last_revealed = active_id;
+        }
+        state.scroll_x
+    };
+
     let mut tabs = div()
+        .relative()
+        .left(px(-scroll_x.round()))
         .flex()
         .flex_row()
         .items_center()
@@ -528,9 +635,7 @@ pub(crate) fn build_tab_bar(
         // Room for the active tab's ring and shadow, which the clip would cut.
         .p(px(TAB_RING_ROOM))
         .m(px(-TAB_RING_ROOM))
-        .min_w_0()
-        .flex_shrink(1.0)
-        .overflow_hidden();
+        .flex_none();
     for (index, tab) in ui.tabs.iter().enumerate() {
         let offset = strip.borrow().offset(tab.id);
         let lifted = raised == Some(tab.id);
@@ -541,16 +646,18 @@ pub(crate) fn build_tab_bar(
             index == ui.active,
             lifted,
             offset,
+            tab_w,
+            disambiguators[index],
             dragging,
             cx,
         );
         // The slot holds the tab's place in the row, so its bounds stay the slot's
         // whatever the tab inside is drawn offset by.
         let slot = div()
-            .flex_shrink(1.0)
-            .min_w(px(TAB_MIN_WIDTH.min(body.1)))
+            .flex_none()
+            .w(px(tab_w))
             .h(px(TAB_HEIGHT));
-        let body = body.0.when(chrome::caption_buttons(), |tab| tab.occlude());
+        let body = body.when(chrome::caption_buttons(), |tab| tab.occlude());
         // The tab in the air paints above the labels it passes over.
         tabs = tabs.child(if lifted {
             slot.child(deferred(body).with_priority(1))
@@ -571,6 +678,61 @@ pub(crate) fn build_tab_bar(
             })
             .collect();
     });
+    let on_wheel = Diffui::listen_on(
+        cx,
+        PaneSet::TAB_BAR,
+        |this, event: &gpui_kit::ScrollEvent, _, cx| {
+            let delta = diffui_widgets::wheel::points(event.delta);
+            let dx = -f32::from(delta.x);
+            let dy = -f32::from(delta.y);
+            let step = if dx.abs() > 0.1 { dx } else { dy };
+            if step.abs() > 0.1 {
+                let mut state = this.tab_strip.borrow_mut();
+                let max_scroll = (state.content_w - state.viewport_w).max(0.0);
+                let next = (state.scroll_x + step).clamp(0.0, max_scroll);
+                if (next - state.scroll_x).abs() > 0.1 {
+                    state.scroll_x = next;
+                    drop(state);
+                    this.notify_panes(cx, PaneSet::TAB_BAR);
+                    cx.stop_propagation();
+                }
+            }
+        },
+    );
+    // Tabs inside the viewport call `.occlude()` on Windows so caption drag
+    // hit-testing doesn't steal clicks, which also blocks a parent div's
+    // `.on_scroll(...)`. Listen on the window via a canvas bounded to the
+    // viewport so both vertical wheel and Shift+wheel / horizontal scroll work
+    // over any tab.
+    let viewport_bounds = Rc::new(std::cell::Cell::new(crate::geometry::Rectangle::default()));
+    let recorded_viewport = viewport_bounds.clone();
+    let scroll_watcher = canvas(
+        move |rect, _, _| recorded_viewport.set(rect.into()),
+        move |_, _, window, _| {
+            window.on_mouse_event(move |event: &gpui_kit::ScrollEvent, phase, window, cx| {
+                if phase.bubble()
+                    && viewport_bounds
+                        .get()
+                        .contains(crate::geometry::Point::from(event.position))
+                {
+                    on_wheel(event, window, cx);
+                }
+            });
+        },
+    )
+    .absolute()
+    .size_full();
+    let tabs = div()
+        .id("tab-strip-viewport")
+        .relative()
+        .flex_none()
+        .w(px(visible_w))
+        .h(px(TAB_HEIGHT + 2.0 * TAB_RING_ROOM))
+        .my(px(-TAB_RING_ROOM))
+        .py(px(TAB_RING_ROOM))
+        .overflow_hidden()
+        .child(scroll_watcher)
+        .child(tabs);
 
     // A drag has to keep tracking the cursor after it leaves the tab that started
     // it, so these listen to the whole window. They are registered in every frame
@@ -619,7 +781,6 @@ pub(crate) fn build_tab_bar(
     // strip stands in for the title bar (see `chrome::titlebar_options`). The
     // caption buttons, where we draw them, float over the trailing inset (see
     // `caption_buttons`).
-    let inset = chrome::leading_inset();
     let row = div()
         .flex()
         .flex_row()
@@ -633,26 +794,30 @@ pub(crate) fn build_tab_bar(
         .when(chrome::app_menu_button(), |row| {
             row.child(app_menu_button(look, cx))
         })
-        // `+` stays with the tabs; the search field gives way to its floor, then
-        // the tabs squeeze.
+        // `+` and the tab-list menu stay with the tabs; `tabs` is already sized
+        // to `visible_w <= avail_tabs_w`, so keeping this cluster `flex_none`
+        // ensures only the search field shrinks and `+`/`▾` never get pushed
+        // behind it.
         .child(
             div()
                 .flex()
                 .flex_row()
                 .items_center()
                 .gap(px(TAB_GAP))
-                .flex_shrink(1.0)
-                .min_w_0()
+                .flex_none()
                 .child(tabs)
                 .child(
                     div()
                         .flex_none()
                         .when(chrome::caption_buttons(), |wrapper| wrapper.occlude())
                         .child(add_button(look, cx)),
-                ),
+                )
+                .when(show_tab_list, |strip| {
+                    strip.child(tab_list_button(look, cx))
+                }),
         )
         .child(div().flex_1().min_w_0())
-        .child(palette_hint(look, cx));
+        .child(palette_hint(look, compact_palette, cx));
 
     // The window's chrome: recessed, with tabs floating on it.
     let bar = div()
@@ -720,7 +885,7 @@ pub(crate) fn build_tab_bar(
     }
 }
 
-/// One repo tab, and its natural width's floor for the slot. The trailing `×`
+/// One repo tab, sized deterministically to `target_w`. The trailing `×`
 /// closes it; a press anywhere else selects it and arms a reorder drag.
 #[allow(clippy::too_many_arguments)]
 fn tab_widget(
@@ -730,9 +895,11 @@ fn tab_widget(
     active: bool,
     lifted: bool,
     offset: f32,
+    target_w: f32,
+    disambiguator: Option<(&str, bool)>,
     dragging: bool,
     cx: &mut Cx,
-) -> (gpui_kit::Stateful<gpui_kit::Div>, f32) {
+) -> gpui_kit::Stateful<gpui_kit::Div> {
     use gpui_kit::base::TestSupportExt as _;
 
     let Look { theme, .. } = look;
@@ -740,23 +907,41 @@ fn tab_widget(
     let element = id.0 as usize;
     let font = look.font;
     let hovered = !dragging && ui.hovered == Some(HoverTarget::Tab(id));
+    let dirty = tab_is_dirty(tab);
 
     let badge = tab_badge(&tab.source, active, look);
 
     let name_color = if active { theme.text } else { theme.muted_text };
-    // owner + name as a tight unit (no gap), matching the design's RepoLabel:
-    // "code/diffui" reads as one path. The badge gets the 6px rhythm from the
-    // outer row instead. The mono badge and the sans name share a baseline.
     let name_font = emphasis_font(font, Weight::MEDIUM);
+    let chrome_width = tab_chrome_width(&tab.source, look.mono);
+    let avail_text = (target_w - chrome_width).max(0.0);
+
+    // Put the repository name first so narrowing never buries it behind a
+    // repeated host/folder prefix. When the tab is squeezed, drop the
+    // disambiguator first, then middle-elide the name so repos sharing a prefix
+    // (e.g. `service-controller` vs `service-worker`) remain distinct.
+    let full_name_width = measure::line_width(&tab.name, TAB_TEXT_SIZE, name_font);
     let mut spans = Vec::new();
-    if let Some((prefix, host)) = tab_prefix(tab) {
+    let qualifier_width = disambiguator.map_or(0.0, |(label, host)| {
+        let qfont = if host { look.mono } else { font };
+        measure::line_width(&format!(" {label}"), TAB_TEXT_SIZE, qfont)
+    });
+    let show_qualifier =
+        disambiguator.is_some() && full_name_width + qualifier_width <= avail_text + 1.0;
+
+    let display_name = if full_name_width > avail_text + 1.0 && avail_text > 0.0 {
+        crate::ellipsis::cut_middle(&tab.name, avail_text, TAB_TEXT_SIZE, name_font).into_owned()
+    } else {
+        tab.name.clone()
+    };
+    spans.push(crate::ellipsis::Span::new(display_name));
+    if show_qualifier && let Some((qualifier, host)) = disambiguator {
         spans.push(
-            crate::ellipsis::Span::new(prefix)
+            crate::ellipsis::Span::new(format!(" {qualifier}"))
                 .font(if host { look.mono } else { font })
                 .color(theme.subtle_text),
         );
     }
-    spans.push(crate::ellipsis::Span::new(tab.name.clone()));
     let name = div()
         .text_size(px(TAB_TEXT_SIZE))
         .whitespace_nowrap()
@@ -784,17 +969,15 @@ fn tab_widget(
         .test_support()
         .h_full()
         .flex()
+        .flex_1()
         .items_center()
         .min_w_0()
-        .flex_shrink(1.0)
         .child(label)
         .tip(tab_tooltip(tab), look);
 
-    // The uncommitted-changes dot lives in the close button's slot and gives way
-    // to the `×` under the cursor, as in editor tabs: every tab keeps one trailing
-    // slot, so the gap after the name is the same whether or not a repo is dirty,
-    // and the tab's width never jumps as that changes.
-    let trailing = if tab_is_dirty(tab) && !hovered {
+    // Every tab reserves the same trailing slot so selecting or hovering never
+    // shifts the label or changes tab width.
+    let trailing = if dirty && !hovered {
         div()
             .flex()
             .flex_none()
@@ -803,17 +986,19 @@ fn tab_widget(
             .size(px(CLOSE_SIDE))
             .child(dirty_dot(theme))
             .into_any_element()
-    } else {
+    } else if active || hovered {
         look.close_button(("tab-close", element), theme.subtle_text)
             .flex_none()
             .on_click(Diffui::on_action(Action::CloseTab(id), cx))
             .into_any_element()
+    } else {
+        div().flex_none().size(px(CLOSE_SIDE)).into_any_element()
     };
 
-    // Inactive tabs stay quiet; hovering one washes it. The label sits in the
-    // same box in every state, so nothing shifts on hover or selection.
+    // Inactive tabs stay quiet; hovering one washes it.
     let wash_fill = (!active && (hovered || lifted)).then(|| theme::hover_wash(theme));
     let wash = div()
+        .relative()
         .flex()
         .flex_row()
         .items_center()
@@ -830,7 +1015,7 @@ fn tab_widget(
             ))
         })
         .child(label)
-        .child(div().ml_auto().flex_none().child(trailing));
+        .child(trailing);
 
     let on_hover = cx.listener(move |this: &mut Diffui, entered: &bool, _, cx| {
         if *entered {
@@ -849,7 +1034,7 @@ fn tab_widget(
 
     // A floating rounded tab. The active one is raised: the panes' surface,
     // a hairline ring and a soft shadow.
-    let body = div()
+    div()
         .id(("tab", element))
         .relative()
         .left(px(offset))
@@ -868,44 +1053,68 @@ fn tab_widget(
         .child(div().relative().size_full().child(wash))
         .cursor_pointer()
         .on_hover(on_hover)
-        .on_mouse_down(MouseButton::Left, on_press);
-    (body, tab_natural_width(ui, tab))
+        .on_mouse_down(MouseButton::Left, on_press)
 }
 
-/// What comes before a tab's name, and whether it is a host: the folder
-/// the repository is in as `code/`, or the machine it is on as `box:`, the
-/// way it is typed to open it. A host is set in mono, as the place it is
-/// rather than part of a path.
-fn tab_prefix(tab: &crate::Tab) -> Option<(String, bool)> {
+/// Optional secondary qualifier shown after a tab's name when needed to tell
+/// open tabs apart: either another open tab shares the same name, or open repo
+/// tabs span multiple machines (local + remote, or two hosts) and this tab is
+/// remote. Returns `(label, is_host)`.
+fn tab_disambiguator<'a>(tabs: &[crate::Tab], tab: &'a crate::Tab) -> Option<(&'a str, bool)> {
     if tab.owner.is_empty() {
         return None;
     }
-    Some(match tab.state.remote {
-        Some(_) => (format!("{}:", tab.owner), true),
-        None => (format!("{}/", tab.owner), false),
-    })
+    let duplicate_name = tabs
+        .iter()
+        .any(|other| other.id != tab.id && other.name == tab.name);
+    let is_host = matches!(
+        tab.source,
+        crate::TabSource::Repo { host: Some(_), .. }
+    );
+    if duplicate_name {
+        return Some((&tab.owner, is_host));
+    }
+    if is_host {
+        let mut first_host: Option<Option<&str>> = None;
+        let mut mixed_hosts = false;
+        for candidate in tabs {
+            if let crate::TabSource::Repo { host, .. } = &candidate.source {
+                let h = host.as_ref().map(|h| h.0.as_str());
+                match first_host {
+                    None => first_host = Some(h),
+                    Some(first) if first != h => {
+                        mixed_hosts = true;
+                        break;
+                    }
+                    _ => {}
+                }
+            }
+        }
+        if mixed_hosts {
+            return Some((&tab.owner, true));
+        }
+    }
+    None
 }
 
-/// A tab's width with nothing cut, so a short name doesn't get stretched to the
-/// squeezed tabs' floor.
-fn tab_natural_width(ui: &Diffui, tab: &crate::Tab) -> f32 {
-    let name_font = emphasis_font(ui.config.ui_font, Weight::MEDIUM);
-    let owner = match tab_prefix(tab) {
-        None => 0.0,
-        Some((prefix, host)) => {
-            let font = if host {
-                ui.config.mono_font
-            } else {
-                ui.config.ui_font
-            };
-            measure::line_width(&prefix, TAB_TEXT_SIZE, font)
-        }
-    };
-    owner
-        + measure::line_width(&tab.name, TAB_TEXT_SIZE, name_font)
-        + 2.0 * LABEL_PAD_X
-        + theme::space::XS
-        + CLOSE_SIDE
+fn tab_badge_label(source: &crate::TabSource) -> &'static str {
+    match source {
+        crate::TabSource::Repo { vcs: Vcs::Jj, .. } => "jj",
+        crate::TabSource::Repo { vcs: Vcs::Git, .. } => "git",
+        crate::TabSource::ForgePr(spec) if spec.kind.merge_requests() => "mr",
+        crate::TabSource::ForgePr(_) => "pr",
+        crate::TabSource::Diff(_) => "diff",
+    }
+}
+
+/// Non-text chrome width inside a tab: padding, badge + gap, and the reserved
+/// trailing close/dirty slot.
+fn tab_chrome_width(source: &crate::TabSource, mono: Font) -> f32 {
+    let badge_font = emphasis_font(mono, Weight::SEMIBOLD);
+    // `TagSize::Small` pads 5px each side (10px total) around its mono label.
+    let badge_w = measure::line_width(tab_badge_label(source), text_size::BADGE, badge_font) + 10.0;
+    let trailing_w = theme::space::XS + CLOSE_SIDE + (LABEL_PAD_X - 3.0);
+    LABEL_PAD_X + badge_w + 6.0 + trailing_w
 }
 
 /// A tab's `jj` / `git` / `pr` / `diff` badge: says what the tab holds. Neutral, and
@@ -913,13 +1122,7 @@ fn tab_natural_width(ui: &Diffui, tab: &crate::Tab) -> f32 {
 /// the panes below show.
 fn tab_badge(source: &crate::TabSource, active: bool, look: Look) -> Div {
     let Look { theme, mono, .. } = look;
-    let label = match source {
-        crate::TabSource::Repo { vcs: Vcs::Jj, .. } => "jj",
-        crate::TabSource::Repo { vcs: Vcs::Git, .. } => "git",
-        crate::TabSource::ForgePr(spec) if spec.kind.merge_requests() => "mr",
-        crate::TabSource::ForgePr(_) => "pr",
-        crate::TabSource::Diff(_) => "diff",
-    };
+    let label = tab_badge_label(source);
     let ink = if active {
         theme.accent
     } else {
@@ -956,6 +1159,394 @@ fn add_button(look: Look, cx: &mut Cx) -> impl IntoElement {
         .flex_none()
         .child(icons::icon(icons::PLUS, 15.0, theme.muted_text))
         .on_click(Diffui::on_action(Action::OpenRepoDialog, cx))
+}
+
+/// `▾` button next to `+`: toggles the open-tabs popover so an overflowed
+/// strip is still one click away.
+fn tab_list_button(look: Look, cx: &mut Cx) -> impl IntoElement {
+    let Look { theme, .. } = look;
+    let (anchor, tracker) = crate::menu::anchor_tracker();
+    let toggle = Diffui::listen(cx, move |this, _: &MouseDownEvent, _, cx| {
+        let rect = anchor.get();
+        TAB_LIST_ANCHOR.with(|cell| cell.set(rect));
+        this.perform(Action::ToggleTabList(rect), cx);
+        cx.stop_propagation();
+    });
+    div()
+        .relative()
+        .flex_none()
+        .when(chrome::caption_buttons(), |wrapper| wrapper.occlude())
+        .child(tracker)
+        .child(
+            look.bare_button("tab-list-menu")
+                .size(px(TAB_HEIGHT))
+                .p(px(0.0))
+                .child(icons::icon(icons::CHEVRON_DOWN, 14.0, theme.muted_text))
+                .tip("List open tabs"),
+        )
+        .on_mouse_down(MouseButton::Left, toggle)
+}
+
+thread_local! {
+    /// The `▾` button's box in the window, so clicking it while the popover is
+    /// open toggles it closed instead of closing and immediately reopening.
+    static TAB_LIST_ANCHOR: std::cell::Cell<crate::geometry::Rectangle> =
+        std::cell::Cell::new(crate::geometry::Rectangle::default());
+}
+
+const TAB_LIST_WIDTH: f32 = 344.0;
+const TAB_LIST_ROW_HEIGHT: f32 = 44.0;
+
+/// Parent folder / host summary for a tab row in the switcher popover, omitting
+/// the repo's own name (already shown on line 1) and contracting `/home/<user>`
+/// on remote paths too.
+fn tab_parent_location(tab: &crate::Tab) -> String {
+    match &tab.source {
+        crate::TabSource::Repo {
+            root,
+            host: Some(host),
+            ..
+        } => {
+            let raw = root.to_string_lossy();
+            let parent = raw.rsplit_once('/').map_or("", |(dir, _)| dir);
+            let short = contract_remote_home(parent);
+            if short.is_empty() {
+                host.0.clone()
+            } else {
+                format!("{host}:{short}")
+            }
+        }
+        crate::TabSource::Repo { root, .. } => {
+            let contracted = crate::contract_user_path(&root.to_string_lossy());
+            let parent = contracted
+                .rsplit_once(['/', '\\'])
+                .map_or(contracted.as_str(), |(dir, _)| dir);
+            parent.to_owned()
+        }
+        crate::TabSource::ForgePr(spec) => spec.reference(),
+        crate::TabSource::Diff(diffui_core::patch::DiffInput::Patch(origin)) => {
+            crate::contract_user_path(&origin.name())
+        }
+        crate::TabSource::Diff(diffui_core::patch::DiffInput::Compare { left, .. }) => {
+            crate::contract_user_path(&left.to_string_lossy())
+        }
+    }
+}
+
+/// Shorten `/home/<user>/...` or `/Users/<user>/...` on remote paths to `~/...`.
+fn contract_remote_home(path: &str) -> String {
+    for prefix in ["/home/", "/Users/"] {
+        if let Some(rest) = path.strip_prefix(prefix) {
+            return match rest.split_once('/') {
+                Some((_, tail)) => format!("~/{tail}"),
+                None => "~".to_owned(),
+            };
+        }
+    }
+    path.to_owned()
+}
+
+/// The open-tabs popover anchored below the strip's `▾` button. Empty when closed.
+pub(crate) fn build_tab_list_popover(
+    ui: &Diffui,
+    look: Look,
+    window: &mut Window,
+    cx: &mut Cx,
+) -> AnyElement {
+    let Some(anchor) = ui.tab_list_anchor().copied() else {
+        return div().into_any_element();
+    };
+    let Look { theme, font, mono } = look;
+    let viewport = window.viewport_size();
+    let vw = f32::from(viewport.width);
+    let vh = f32::from(viewport.height);
+
+    // Position directly under the `▾` button, clamped inside the window.
+    let x = (anchor.x + anchor.width - TAB_LIST_WIDTH)
+        .clamp(8.0, (vw - TAB_LIST_WIDTH - 8.0).max(8.0));
+    let y = (anchor.y + anchor.height + 6.0).min((vh - 120.0).max(8.0));
+
+    let header_font = emphasis_font(font, Weight::SEMIBOLD);
+    let switch_keys = crate::overlay_kit::bound_keys(
+        ui,
+        crate::commands::Context::Base,
+        &["tab.switch"],
+    );
+    let header = div()
+        .w_full()
+        .h(px(34.0))
+        .px(px(12.0))
+        .flex()
+        .flex_row()
+        .items_center()
+        .justify_between()
+        .flex_none()
+        .child(typography::baseline_row(
+            [
+                Aligned::text(
+                    typography::line("Open tabs", header_font, text_size::CAPTION, theme.muted_text),
+                    header_font,
+                    text_size::CAPTION,
+                ),
+                Aligned::gap(6.0),
+                Aligned::text(
+                    typography::line(
+                        ui.tabs.len().to_string(),
+                        mono,
+                        text_size::BADGE,
+                        theme.subtle_text,
+                    )
+                    .px(px(5.0))
+                    .rounded(px(radius::SM))
+                    .bg(theme::well_wash(theme)),
+                    mono,
+                    text_size::BADGE,
+                ),
+            ],
+            0.0,
+        ))
+        .child(
+            div()
+                .id("tab-list-search-btn")
+                .flex()
+                .flex_row()
+                .items_center()
+                .gap(px(6.0))
+                .px(px(6.0))
+                .py(px(3.0))
+                .rounded(px(radius::SM))
+                .cursor_pointer()
+                .hover(move |style| style.bg(theme::hover_wash(theme)))
+                .child(icons::icon(icons::SEARCH, 12.0, theme.subtle_text))
+                .when(!switch_keys.is_empty(), |btn| {
+                    btn.child(ui::chord(switch_keys, look))
+                })
+                .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
+                .on_click(Diffui::on_action(
+                    Action::OpenPaletteWith("%".to_owned()),
+                    cx,
+                )),
+        );
+
+    let list_inset = theme::list::INSET;
+    let subtitle_max_w = TAB_LIST_WIDTH - 2.0 * list_inset - 20.0 - 30.0 - 10.0 - 34.0;
+    let mut rows = div().w_full().flex().flex_col().gap(px(1.0));
+    for (index, tab) in ui.tabs.iter().enumerate() {
+        let id = tab.id;
+        let active = index == ui.active;
+        let dirty = tab_is_dirty(tab);
+        let group: gpui_kit::SharedString = format!("tab-list-row-{index}").into();
+        let name_font = emphasis_font(
+            font,
+            if active {
+                Weight::SEMIBOLD
+            } else {
+                Weight::MEDIUM
+            },
+        );
+        let subtitle = tab_parent_location(tab);
+        let subtitle_cut =
+            crate::ellipsis::cut_middle(&subtitle, subtitle_max_w.max(40.0), text_size::CAPTION, mono)
+                .into_owned();
+        let shortcut = (index < 9).then(|| format!("tab.select-{}", index + 1)).and_then(|cmd| {
+            ui.keymap
+                .chord_for(crate::commands::Context::Base, &cmd)
+                .map(|chord| chord.display())
+        });
+
+        let active_fill = active.then(|| {
+            Color {
+                a: 0.10,
+                ..theme.accent
+            }
+        });
+        let row = div()
+            .id(("tab-list-item", id.0 as usize))
+            .group(group.clone())
+            .relative()
+            .w_full()
+            .h(px(TAB_LIST_ROW_HEIGHT))
+            .px(px(10.0))
+            .flex()
+            .flex_row()
+            .items_center()
+            .gap(px(10.0))
+            .rounded(px(radius::CONTROL))
+            .cursor_pointer()
+            .when_some(active_fill, |row, fill| row.bg(fill))
+            .hover(move |style| {
+                style.bg(if active {
+                    Color {
+                        a: 0.14,
+                        ..theme.accent
+                    }
+                } else {
+                    theme::hover_wash(theme)
+                })
+            })
+            // Left accent bar on the active tab so it stands out without
+            // shifting the badge alignment.
+            .when(active, |row| {
+                row.child(
+                    div()
+                        .absolute()
+                        .left(px(2.0))
+                        .top(px(10.0))
+                        .bottom(px(10.0))
+                        .w(px(2.5))
+                        .rounded(px(2.0))
+                        .bg(theme.accent),
+                )
+            })
+            // Fixed-width badge column so every repo name starts at the exact same x.
+            .child(
+                div()
+                    .w(px(30.0))
+                    .flex_none()
+                    .flex()
+                    .items_center()
+                    .justify_center()
+                    .child(tab_badge(&tab.source, active, look)),
+            )
+            // Repo name + parent path stacked cleanly.
+            .child(
+                div()
+                    .flex_1()
+                    .min_w_0()
+                    .flex()
+                    .flex_col()
+                    .justify_center()
+                    .gap(px(1.0))
+                    .child(
+                        div()
+                            .w_full()
+                            .flex()
+                            .flex_row()
+                            .items_center()
+                            .gap(px(6.0))
+                            .min_w_0()
+                            .child(
+                                typography::line(tab.name.clone(), name_font, text_size::BODY, theme.text)
+                                    .min_w_0()
+                                    .flex_shrink(1.0)
+                                    .overflow_hidden()
+                                    .text_ellipsis(),
+                            )
+                            .when(dirty, |line| line.child(div().flex_none().child(dirty_dot(theme)))),
+                    )
+                    .when(!subtitle_cut.is_empty(), |col| {
+                        col.child(
+                            typography::line(subtitle_cut, mono, text_size::CAPTION, theme.subtle_text)
+                                .overflow_hidden()
+                                .text_ellipsis(),
+                        )
+                    }),
+            )
+            // Right slot: quiet shortcut at rest, close `×` on hover.
+            .child(
+                div()
+                    .relative()
+                    .flex_none()
+                    .flex()
+                    .items_center()
+                    .justify_end()
+                    .when_some(shortcut, |slot, key| {
+                        slot.child(
+                            div()
+                                .group_hover(group.clone(), |el| el.opacity(0.0))
+                                .child(typography::line(
+                                    key,
+                                    font,
+                                    text_size::BADGE,
+                                    theme.subtle_text,
+                                )),
+                        )
+                    })
+                    .child(
+                        div()
+                            .absolute()
+                            .right_0()
+                            .opacity(0.0)
+                            .group_hover(group, |el| el.opacity(1.0))
+                            .child(
+                                look.close_button(("tab-list-close", id.0 as usize), theme.subtle_text)
+                                    .on_click(Diffui::listen(cx, move |this, _, _, cx| {
+                                        cx.stop_propagation();
+                                        this.perform(Action::CloseTab(id), cx);
+                                    })),
+                            ),
+                    ),
+            )
+            .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
+            .on_click(Diffui::listen(cx, move |this, _, _, cx| {
+                this.pop_mode(crate::modes::ModeKind::TabList);
+                this.perform(Action::SelectTab(id), cx);
+            }));
+        rows = rows.child(row);
+    }
+
+    let content_list_h = ui.tabs.len() as f32 * TAB_LIST_ROW_HEIGHT
+        + ui.tabs.len().saturating_sub(1) as f32 * 1.0
+        + 2.0 * list_inset;
+    // Grow to full available window height before introducing a scrollbar.
+    let max_list_h = (vh - y - 34.0 - 1.0 - 16.0).max(TAB_LIST_ROW_HEIGHT + 2.0 * list_inset);
+    let list = if content_list_h > max_list_h {
+        let handle = ui::scroll_handle("tab-list-popover-scroll", window, cx)
+            .read(cx)
+            .clone();
+        div().w_full().h(px(max_list_h)).child(ui::scroll_list(
+            "tab-list-popover-list",
+            &handle,
+            ui::ScrollList {
+                inset: [list_inset, list_inset].into(),
+                ..Default::default()
+            },
+            rows,
+        ))
+    } else {
+        div().w_full().p(px(list_inset)).child(rows)
+    };
+
+    let bounds = std::rc::Rc::new(std::cell::Cell::new(crate::geometry::Rectangle::default()));
+    let recorded = bounds.clone();
+    let close = Diffui::on_action::<MouseDownEvent>(Action::CloseTabList, cx);
+    let watcher = canvas(
+        move |rect, _, _| recorded.set(rect.into()),
+        move |_, _, window, _| {
+            window.on_mouse_event(move |event: &MouseDownEvent, phase, window, cx| {
+                let at = crate::geometry::Point::from(event.position);
+                let on_button = TAB_LIST_ANCHOR.with(|cell| cell.get().contains(at));
+                if phase == gpui_kit::DispatchPhase::Capture
+                    && !bounds.get().contains(at)
+                    && !on_button
+                {
+                    close(event, window, cx);
+                }
+            });
+        },
+    )
+    .absolute()
+    .size_full();
+
+    let card = theme::surface(div(), theme::Elevation::Popover, theme)
+        .id("tab-list-popover")
+        .relative()
+        .w(px(TAB_LIST_WIDTH))
+        .flex()
+        .flex_col()
+        .overflow_hidden()
+        .occlude()
+        .child(watcher)
+        .child(header)
+        .child(crate::root::horizontal_divider(theme))
+        .child(list);
+
+    div()
+        .absolute()
+        .left(px(x))
+        .top(px(y))
+        .child(card)
+        .into_any_element()
 }
 
 /// The ☰ holding the application menus where there's no global menu bar to
@@ -1063,40 +1654,36 @@ pub(crate) fn caption_buttons(theme: ThemeSpec, window: &Window) -> AnyElement {
 }
 
 /// The right-hand search field: opens the command palette, and says what it
-/// searches and its key.
-fn palette_hint(look: Look, cx: &mut Cx) -> impl IntoElement {
+/// searches and its key. Collapses to a compact icon + keycap pill when the
+/// strip is tight so tabs keep their width.
+fn palette_hint(look: Look, compact: bool, cx: &mut Cx) -> impl IntoElement {
     let Look { theme, .. } = look;
     use gpui_kit::base::TestSupportExt as _;
     let font = look.font;
-    let placeholder = div()
-        .flex_1()
-        .min_w_0()
-        .overflow_hidden()
-        .whitespace_nowrap()
-        .text_ellipsis()
-        .child(typography::line(
-            "Search revisions, files, commands",
-            font,
-            text_size::BODY,
-            theme.subtle_text,
-        ));
     let keys = ui::chord(
         crate::overlay_kit::chord_keys(&chrome::cmd_label("K")),
         look,
     );
-    div()
+    let field = div()
         .id("palette-hint")
         .test_support()
         .flex()
         .flex_row()
         .items_center()
         .gap(px(theme::space::SM))
-        .flex_shrink(1.0)
-        .w(px(OMNI_WIDTH))
-        .min_w(px(OMNI_MIN_WIDTH))
         .h(px(TAB_HEIGHT))
         .pl(px(10.0))
         .pr(px(5.0))
+        .map(|field| {
+            if compact {
+                field.flex_none()
+            } else {
+                field
+                    .flex_shrink(1.0)
+                    .w(px(OMNI_WIDTH))
+                    .min_w(px(OMNI_MIN_WIDTH))
+            }
+        })
         .map(|field| {
             theme::squircle(
                 field,
@@ -1113,11 +1700,30 @@ fn palette_hint(look: Look, cx: &mut Cx) -> impl IntoElement {
         ))
         .cursor_pointer()
         .child(icons::icon(icons::SEARCH, 14.0, theme.subtle_text))
-        .child(placeholder)
+        .when(!compact, |field| {
+            let placeholder = div()
+                .flex_1()
+                .min_w_0()
+                .overflow_hidden()
+                .whitespace_nowrap()
+                .text_ellipsis()
+                .child(typography::line(
+                    "Search revisions, files, tabs, commands",
+                    font,
+                    text_size::BODY,
+                    theme.subtle_text,
+                ));
+            field.child(placeholder)
+        })
         .child(keys)
         .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
         .on_click(Diffui::on_action(Action::OpenPalette, cx))
-        .when(chrome::caption_buttons(), |field| field.occlude())
+        .when(chrome::caption_buttons(), |field| field.occlude());
+    if compact {
+        field.tip("Search revisions, files, tabs, commands", look)
+    } else {
+        field
+    }
 }
 
 /// Modal confirmation for a guarded mutation (see [`crate::ConfirmDialog`]). Empty
@@ -2551,5 +3157,84 @@ mod tests {
 
         let widths = [40.0, 40.0, 200.0];
         assert_eq!(drop_index(&widths, 2, slot(&widths, 2), 0.0), 0);
+    }
+
+    fn remote_tab(id: u64, host: &str, root: &str) -> crate::Tab {
+        let host_id = diffui_core::remote::HostId(host.to_owned());
+        let repo = crate::tabs::tests::repository(root);
+        let (_, name) = crate::repo_label(&repo.root);
+        let state = crate::TabState::unloaded(Some(repo.clone()), Some(String::new()));
+        crate::Tab {
+            id: TabId(id),
+            owner: host.to_owned(),
+            name,
+            source: crate::TabSource::Repo {
+                vcs: repo.vcs,
+                root: repo.root,
+                host: Some(host_id),
+            },
+            state,
+        }
+    }
+
+    fn local_tab(id: u64, root: &str) -> crate::Tab {
+        let repo = crate::tabs::tests::repository(root);
+        let (owner, name) = crate::repo_label(&repo.root);
+        crate::Tab {
+            id: TabId(id),
+            owner,
+            name,
+            source: crate::TabSource::Repo {
+                vcs: repo.vcs,
+                root: repo.root.clone(),
+                host: None,
+            },
+            state: crate::TabState::unloaded(Some(repo), Some(String::new())),
+        }
+    }
+
+    #[test]
+    fn single_host_distinct_repos_omit_redundant_host_prefix() {
+        let tabs = [
+            remote_tab(1, "devbox", "/home/u/work/service-controller"),
+            remote_tab(2, "devbox", "/home/u/work/service-worker"),
+        ];
+        assert_eq!(tab_disambiguator(&tabs, &tabs[0]), None);
+        assert_eq!(tab_disambiguator(&tabs, &tabs[1]), None);
+    }
+
+    #[test]
+    fn duplicate_repo_names_and_mixed_hosts_disambiguate() {
+        let dup_local = [
+            local_tab(1, "/work/a/service"),
+            local_tab(2, "/work/b/service"),
+            local_tab(3, "/work/b/unique"),
+        ];
+        assert_eq!(tab_disambiguator(&dup_local, &dup_local[0]), Some(("a", false)));
+        assert_eq!(tab_disambiguator(&dup_local, &dup_local[1]), Some(("b", false)));
+        assert_eq!(tab_disambiguator(&dup_local, &dup_local[2]), None);
+
+        let mixed = [
+            local_tab(1, "/work/diffui"),
+            remote_tab(2, "devbox", "/home/u/service-controller"),
+        ];
+        assert_eq!(tab_disambiguator(&mixed, &mixed[0]), None);
+        assert_eq!(tab_disambiguator(&mixed, &mixed[1]), Some(("devbox", true)));
+    }
+
+    #[test]
+    fn uniform_tab_width_shrinks_restores_and_clamps_at_floor() {
+        // Wide window: capped at TAB_MAX_WIDTH.
+        assert_eq!(compute_uniform_tab_width(4, 1200.0), TAB_MAX_WIDTH);
+
+        // Narrow window: shrinks uniformly between floor and max.
+        let narrow = compute_uniform_tab_width(4, 620.0);
+        assert!(narrow >= TAB_MIN_WIDTH && narrow < TAB_MAX_WIDTH);
+
+        // Widening back immediately restores TAB_MAX_WIDTH.
+        assert_eq!(compute_uniform_tab_width(4, 1200.0), TAB_MAX_WIDTH);
+
+        // Overflow: clamps at TAB_MIN_WIDTH so tabs never crush.
+        assert_eq!(compute_uniform_tab_width(8, 500.0), TAB_MIN_WIDTH);
     }
 }

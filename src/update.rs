@@ -309,6 +309,7 @@ impl Diffui {
             hovered: None,
             panel_peek: None,
             tab_strip: Default::default(),
+            tab_mru: Vec::new(),
             modifiers: keyboard::Modifiers::default(),
             toasts: Vec::new(),
             next_toast_id: 0,
@@ -333,6 +334,9 @@ impl Diffui {
             app.report_command_problems(&problems);
         }
         app.start_plugins();
+        if let Some(active) = app.active_tab_id() {
+            app.record_tab_mru(active);
+        }
         // Kicks the streaming load for whatever the active tab is: a repo walk,
         // a PR stream, or nothing when no tab opened.
         app.ensure_active_loaded();
@@ -1040,6 +1044,7 @@ impl Diffui {
 
             // ── Overlays ────────────────────────────────────────────────
             Action::OpenPalette => self.open_palette(cx),
+            Action::OpenPaletteWith(query) => self.open_palette_with(query, cx),
             Action::ClosePalette => {
                 self.pop_mode(ModeKind::Palette);
             }
@@ -1160,6 +1165,18 @@ impl Diffui {
             }
             Action::CloseActivityPopover => {
                 self.pop_mode(ModeKind::ActivityPopover);
+            }
+            Action::ToggleTabList(anchor) => {
+                if self.mode(ModeKind::TabList).is_some() {
+                    self.pop_mode(ModeKind::TabList);
+                } else {
+                    self.pop_mode(ModeKind::Menu);
+                    self.pop_mode(ModeKind::ActivityPopover);
+                    self.push_mode(Mode::TabList(anchor));
+                }
+            }
+            Action::CloseTabList => {
+                self.pop_mode(ModeKind::TabList);
             }
             Action::ClearActivities => {
                 self.active_mut().activities.clear_finished();
@@ -1331,6 +1348,9 @@ impl Diffui {
                     self.activate_tab(id, cx)
                 }
             }
+            Action::SelectNextTab => self.select_adjacent_tab(1, cx),
+            Action::SelectPreviousTab => self.select_adjacent_tab(-1, cx),
+            Action::SelectLastTab => self.select_last_tab(cx),
             Action::CloseTab(id) => self.close_tab(id, cx),
             Action::OpenClipboardPatch => self.open_clipboard_patch(cx),
             Action::CloseActiveTab => {
@@ -1339,6 +1359,7 @@ impl Diffui {
                     self.close_tab(id, cx)
                 }
             }
+            Action::CloseOtherTabs(id) => self.close_other_tabs(id, cx),
             Action::MoveTab { id, to } => {
                 self.move_tab(id, to);
             }
@@ -2176,6 +2197,7 @@ impl Diffui {
     ) {
         self.active_mut().pop_mode(ModeKind::Find);
         self.pop_mode(ModeKind::OpenRepo);
+        self.pop_mode(ModeKind::TabList);
         self.pop_mode(ModeKind::Palette);
         let state = PaletteState::choose(self, run, title.to_owned(), choices);
         self.push_mode(Mode::Palette(state));
@@ -2183,11 +2205,21 @@ impl Diffui {
     }
 
     fn open_palette(&mut self, cx: &mut Cx) {
+        self.open_palette_with(String::new(), cx)
+    }
+
+    fn open_palette_with(&mut self, query: String, cx: &mut Cx) {
         self.active_mut().pop_mode(ModeKind::Find);
         self.pop_mode(ModeKind::OpenRepo);
-        let state = PaletteState::open(self);
+        self.pop_mode(ModeKind::TabList);
+        self.pop_mode(ModeKind::Palette);
+        let caret = query.len();
+        let state = PaletteState::open_with(self, query);
         self.push_mode(Mode::Palette(state));
-        crate::input::focus(palette::PALETTE_INPUT_ID, cx)
+        crate::input::focus(palette::PALETTE_INPUT_ID, cx);
+        if caret > 0 {
+            crate::input::set_caret(palette::PALETTE_INPUT_ID, caret, cx);
+        }
     }
 
     /// Lift the palette out of the mode stack so the matcher can borrow `&self`
@@ -3846,6 +3878,11 @@ impl Diffui {
                 let path = path.clone();
                 self.pop_mode(ModeKind::Palette);
                 self.perform(Action::JumpToFile(path), cx)
+            }
+            (None, ResultRef::Tab(id)) => {
+                let id = *id;
+                self.pop_mode(ModeKind::Palette);
+                self.perform(Action::SelectTab(id), cx)
             }
             // Actions column: the row is always a Command — run it against
             // the column's target.

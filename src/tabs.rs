@@ -109,9 +109,64 @@ impl Diffui {
         // Persist the new active tab so it's re-focused next launch.
         self.mark_geometry_dirty();
         self.active = target;
+        self.record_tab_mru(id);
         {
             self.on_active_tab_changed(cx);
             self.ensure_active_loaded();
+        }
+    }
+
+    /// Record `id` as the most recently active tab.
+    pub(crate) fn record_tab_mru(&mut self, id: TabId) {
+        self.tab_mru.retain(|&seen| seen != id);
+        self.tab_mru.insert(0, id);
+    }
+
+    /// The most recently active tab other than the current one, if any.
+    pub(crate) fn last_used_tab(&self) -> Option<TabId> {
+        let active = self.active_tab_id();
+        self.tab_mru
+            .iter()
+            .copied()
+            .find(|&id| Some(id) != active && self.tabs.iter().any(|tab| tab.id == id))
+    }
+
+    /// Position of `id` in MRU order (0 = most recent), or `usize::MAX`.
+    pub(crate) fn tab_mru_rank(&self, id: TabId) -> usize {
+        self.tab_mru
+            .iter()
+            .position(|&seen| seen == id)
+            .unwrap_or(usize::MAX)
+    }
+
+    /// Cycle to the next (`delta = 1`) or previous (`delta = -1`) tab in strip order.
+    pub(crate) fn select_adjacent_tab(&mut self, delta: isize, cx: &mut Cx) {
+        let len = self.tabs.len();
+        if len <= 1 {
+            return;
+        }
+        let target = (self.active as isize + delta).rem_euclid(len as isize) as usize;
+        let id = self.tabs[target].id;
+        self.activate_tab(id, cx);
+    }
+
+    /// Switch to the previously active tab.
+    pub(crate) fn select_last_tab(&mut self, cx: &mut Cx) {
+        if let Some(id) = self.last_used_tab() {
+            self.activate_tab(id, cx);
+        }
+    }
+
+    /// Close every open tab except `keep`.
+    pub(crate) fn close_other_tabs(&mut self, keep: TabId, cx: &mut Cx) {
+        let others: Vec<TabId> = self
+            .tabs
+            .iter()
+            .map(|tab| tab.id)
+            .filter(|&id| id != keep)
+            .collect();
+        for id in others {
+            self.close_tab(id, cx);
         }
     }
 
@@ -171,6 +226,7 @@ impl Diffui {
         // The open-tab set is changing — re-persist the session.
         self.mark_geometry_dirty();
         self.repo_layouts.remember(&self.tabs[index]);
+        self.tab_mru.retain(|&seen| seen != id);
 
         if !closing_active {
             self.tabs.remove(index);
@@ -190,6 +246,8 @@ impl Diffui {
             // Back to the welcome screen. Reset the no-tab state so a prior
             // stint there (a failed `--path`, say) doesn't resurface behind it.
             self.no_tab = TabState::empty();
+        } else if let Some(active) = self.active_tab_id() {
+            self.record_tab_mru(active);
         }
         {
             self.on_active_tab_changed(cx);
@@ -439,6 +497,7 @@ impl Diffui {
         if was_empty {
             // No active tab to switch from — the new one is simply it.
             self.active = 0;
+            self.record_tab_mru(id);
             {
                 self.on_active_tab_changed(cx);
                 self.ensure_active_loaded();
@@ -522,6 +581,7 @@ pub(crate) mod tests {
             hovered: None,
             panel_peek: None,
             tab_strip: Default::default(),
+            tab_mru: Vec::new(),
             toasts: Vec::new(),
             next_toast_id: 0,
             window: None,

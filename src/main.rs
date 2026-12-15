@@ -490,6 +490,9 @@ pub(crate) struct Diffui {
     pub(crate) panel_peek: Option<root::PanelPeek>,
     /// The tab strip's drag and slide state.
     pub(crate) tab_strip: tab_bar::Strip,
+    /// Open tab ids ordered most-recently-active first, for `tab.last` and the
+    /// palette's Tabs switcher.
+    pub(crate) tab_mru: Vec<TabId>,
     /// Transient error toasts (failed mutation/fetch/undo), newest last.
     /// The activity log keeps the durable record; these only make a failure
     /// impossible to miss. Auto-pruned after a few seconds, click to dismiss.
@@ -1529,9 +1532,11 @@ pub(crate) fn repo_label(root: &Path) -> (String, String) {
 /// `expand_user_path`, used so recent-repo rows show the short `~/code/foo`
 /// form rather than the absolute path.
 pub(crate) fn contract_user_path(path: &str) -> String {
+    let path = path.strip_prefix(r"\\?\").unwrap_or(path);
     if let Some(home) = app_files::home() {
         let home = home.to_string_lossy();
-        if let Some(rest) = path.strip_prefix(home.as_ref()) {
+        let home = home.strip_prefix(r"\\?\").unwrap_or(&home);
+        if let Some(rest) = path.strip_prefix(home) {
             return format!("~{rest}");
         }
     }

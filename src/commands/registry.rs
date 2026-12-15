@@ -279,7 +279,7 @@ impl Entry {
                 _ => places.revision,
             },
             PaletteScope::File => places.file,
-            PaletteScope::Hidden | PaletteScope::RevisionVerb => false,
+            PaletteScope::Tab | PaletteScope::Hidden | PaletteScope::RevisionVerb => false,
         }
     }
 }
@@ -536,7 +536,12 @@ fn builtin_icon(id: &str) -> &'static str {
         "file.expand-diff" => icons::UNFOLD_VERTICAL,
         "lines.toggle" | "changes.toggle-file" | "selection.toggle" => icons::LIST_CHECKS,
         "range.edit" => icons::PENCIL,
-        "tab.close" | "changes.clear" => icons::CLOSE,
+        "tab.switch" => icons::FOLDER_OPEN,
+        "tab.next" => icons::ARROW_RIGHT,
+        "tab.previous" => icons::ARROW_LEFT,
+        "tab.last" => icons::ARROW_LEFT_RIGHT,
+        "tab.close" | "tab.close-target" | "tab.close-others" | "changes.clear" => icons::CLOSE,
+        "tab.copy-path" => icons::COPY,
         "forge.create" | "forge.update" | "forge.submit-stack" | "forge.open-tab" => {
             icons::PULL_REQUEST
         }

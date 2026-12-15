@@ -892,6 +892,7 @@ fn floats_pane(ui: &Diffui, look: Look, window: &mut Window, cx: &mut Cx) -> Any
         .child(panel_peek(ui, look, cx))
         .child(palette::build_overlay(ui, look, window, cx))
         .child(activity::activity_popover(ui, look, window, cx))
+        .child(tab_bar::build_tab_list_popover(ui, look, window, cx))
         // Under the menu, which its font buttons open over it.
         .child(crate::settings::build_overlay(ui, look, window, cx))
         .child(menu::build_overlay(ui, look, window, cx))

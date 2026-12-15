@@ -27,7 +27,7 @@ use crate::history_panel::HistoryAction;
 use crate::palette::{self, ResultRef};
 use crate::revops::{self, RevopsAction};
 use crate::theme::ThemePreference;
-use crate::{DetailField, Diffui, MainView, mutations};
+use crate::{DetailField, Diffui, MainView, TabId, mutations};
 
 mod registry;
 pub(crate) use registry::{CommandId, Disabled, Entry, GROUPS, Handler, Registry};
@@ -71,6 +71,8 @@ contexts! {
     Menu = "menu",
     OpenRepo = "open-repo",
     ActivityPopover = "activity",
+    /// The all-tabs switcher popover.
+    TabList = "tab-list",
     /// The bookmark-name prompt.
     Prompt = "prompt",
     /// The keyboard-shortcut cheat sheet.
@@ -119,6 +121,8 @@ pub(crate) enum PaletteScope {
     Revision,
     /// The actions column pushed from a file result.
     File,
+    /// The actions column pushed from a tab result.
+    Tab,
     /// A revision verb: listed at the top level acting on the selected
     /// revision (the row names it), and in a revision result's actions
     /// column acting on that result.
@@ -182,6 +186,13 @@ impl CommandArg {
         match self {
             CommandArg::Path(path) => Some(path),
             CommandArg::Browse { path, .. } => path.as_deref(),
+            _ => None,
+        }
+    }
+
+    fn tab(&self) -> Option<TabId> {
+        match self {
+            CommandArg::Result(ResultRef::Tab(id)) => Some(*id),
             _ => None,
         }
     }
@@ -2423,7 +2434,73 @@ pub(crate) static REGISTRY: &[Command] = &[
         build: |_ui, _arg| Some(Action::SetMainView(MainView::Source)),
         palette: PaletteScope::Root,
     },
+    Command {
+        id: "tab-list.close",
+        label: "Close tab list",
+        hint: "Dismiss the open-tabs popover",
+        contexts: &[Context::TabList],
+        chords: &["esc"],
+        mac_chords: &[],
+        enabled: always,
+        build: |_ui, _arg| Some(Action::CloseTabList),
+        palette: PaletteScope::Hidden,
+    },
     // ── Tabs ────────────────────────────────────────────────────────────
+    Command {
+        id: "tab.switch",
+        label: "Switch tab",
+        hint: "Fuzzy-search and switch between open tabs",
+        contexts: &[Context::Base, Context::Palette],
+        chords: &["cmd+A"],
+        mac_chords: &[],
+        enabled: |ui, _arg| require(!ui.tabs.is_empty(), "No tabs open"),
+        build: |_ui, _arg| Some(Action::OpenPaletteWith("%".to_owned())),
+        palette: PaletteScope::Root,
+    },
+    Command {
+        id: "tab.next",
+        label: "Next tab",
+        hint: "Activate the next tab in the strip",
+        contexts: &[Context::Base],
+        chords: &["ctrl+tab"],
+        mac_chords: &[],
+        enabled: |ui, _arg| require(ui.tabs.len() > 1, "Only one tab is open"),
+        build: |_ui, _arg| Some(Action::SelectNextTab),
+        palette: PaletteScope::Root,
+    },
+    Command {
+        id: "tab.previous",
+        label: "Previous tab",
+        hint: "Activate the previous tab in the strip",
+        contexts: &[Context::Base],
+        chords: &["ctrl+shift+tab"],
+        mac_chords: &[],
+        enabled: |ui, _arg| require(ui.tabs.len() > 1, "Only one tab is open"),
+        build: |_ui, _arg| Some(Action::SelectPreviousTab),
+        palette: PaletteScope::Root,
+    },
+    Command {
+        id: "tab.last",
+        label: "Last active tab",
+        hint: "Switch back to the previously active tab",
+        contexts: &[Context::Base],
+        chords: &[],
+        mac_chords: &[],
+        enabled: |ui, _arg| require(ui.last_used_tab().is_some(), "No previous tab"),
+        build: |_ui, _arg| Some(Action::SelectLastTab),
+        palette: PaletteScope::Root,
+    },
+    Command {
+        id: "tab.select",
+        label: "Switch to tab",
+        hint: "Activate this tab",
+        contexts: &[Context::Base],
+        chords: &[],
+        mac_chords: &[],
+        enabled: always,
+        build: |_ui, arg| arg.tab().map(Action::SelectTab),
+        palette: PaletteScope::Hidden,
+    },
     Command {
         id: "tab.close",
         label: "Close tab",
@@ -2434,6 +2511,51 @@ pub(crate) static REGISTRY: &[Command] = &[
         enabled: always,
         build: |_ui, _arg| Some(Action::CloseActiveTab),
         palette: PaletteScope::Root,
+    },
+    Command {
+        id: "tab.close-target",
+        label: "Close tab",
+        hint: "Close this tab",
+        contexts: &[Context::Base],
+        chords: &[],
+        mac_chords: &[],
+        enabled: always,
+        build: |ui, arg| {
+            arg.tab()
+                .or_else(|| ui.active_tab_id())
+                .map(Action::CloseTab)
+        },
+        palette: PaletteScope::Tab,
+    },
+    Command {
+        id: "tab.close-others",
+        label: "Close other tabs",
+        hint: "Close every tab except this one",
+        contexts: &[Context::Base],
+        chords: &[],
+        mac_chords: &[],
+        enabled: |ui, _arg| require(ui.tabs.len() > 1, "Only one tab is open"),
+        build: |ui, arg| {
+            arg.tab()
+                .or_else(|| ui.active_tab_id())
+                .map(Action::CloseOtherTabs)
+        },
+        palette: PaletteScope::Tab,
+    },
+    Command {
+        id: "tab.copy-path",
+        label: "Copy repository path",
+        hint: "Copy this tab's path or reference",
+        contexts: &[Context::Base],
+        chords: &[],
+        mac_chords: &[],
+        enabled: always,
+        build: |ui, arg| {
+            let id = arg.tab()?;
+            let tab = ui.tabs.iter().find(|tab| tab.id == id)?;
+            Some(Action::Copy(crate::tab_bar::tab_location(tab)))
+        },
+        palette: PaletteScope::Tab,
     },
     tab_select!(1, "tab.select-1", "Go to tab 1", "cmd+1", 0),
     tab_select!(2, "tab.select-2", "Go to tab 2", "cmd+2", 1),

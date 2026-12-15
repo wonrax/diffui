@@ -74,6 +74,8 @@ pub(crate) enum Action {
 
     // ── Overlays ────────────────────────────────────────────────────────
     OpenPalette,
+    /// Open the command palette pre-filled with a scope prefix (e.g. `%` for tabs).
+    OpenPaletteWith(String),
     ClosePalette,
     TogglePalette,
     /// Esc / Backspace at empty input: pop the rightmost palette column.
@@ -121,6 +123,8 @@ pub(crate) enum Action {
     ToggleActivityPopover,
     CloseActivityPopover,
     ClearActivities,
+    ToggleTabList(crate::geometry::Rectangle),
+    CloseTabList,
     DismissMenu,
     /// Open or close the keyboard-shortcut cheat sheet.
     ToggleShortcuts,
@@ -174,8 +178,13 @@ pub(crate) enum Action {
     SelectTab(TabId),
     /// Activate the tab at this position (⌘1–9). Out of range is a no-op.
     SelectTabIndex(usize),
+    SelectNextTab,
+    SelectPreviousTab,
+    /// Switch back to the most recently active tab before the current one.
+    SelectLastTab,
     CloseTab(TabId),
     CloseActiveTab,
+    CloseOtherTabs(TabId),
     /// Reorder: put this tab at position `to`. Which tab is active is
     /// untouched. Dragging a tab along the strip emits one per slot crossed.
     MoveTab {

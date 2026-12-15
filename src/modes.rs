@@ -103,6 +103,8 @@ modes! {
         Confirm(ConfirmDialog; confirm) => Confirm,
         OpenRepo(OpenRepoDialog; open_repo_dialog, open_repo_dialog_mut) => OpenRepo,
         ActivityPopover => ActivityPopover,
+        /// The all-tabs switcher popover anchored under the strip's `▾` button.
+        TabList(crate::geometry::Rectangle; tab_list_anchor) => TabList,
         /// The bookmark-name prompt (create / rename).
         NamePrompt(crate::bookmarks::NamePrompt) => Prompt,
         /// The create / update pull request dialog.
